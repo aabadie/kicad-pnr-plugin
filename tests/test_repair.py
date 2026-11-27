@@ -51,3 +51,26 @@ def test_repair_reverts_a_window_that_makes_the_board_worse(tiny_board, tmp_path
     assert res.drc.errors == ()
     assert res.changes.is_empty()
     assert any("reverted" in n for n in res.notes)
+
+
+class _NoChangeEngine:
+    """Changes nothing, so that every round of repair sees the same problems."""
+    name = "nochange"
+
+    def route(self, job):
+        return EngineResult(ChangeSet(), 0.0, (), ())
+
+
+def test_a_window_not_fixed_is_retried_with_a_larger_margin(tiny_board, tmp_path, monkeypatch):
+    margins: list[float] = []
+    real = repair_module.windows_from_drc
+
+    def recording_windows(report, margin_mm=3.0, max_side_mm=40.0):
+        margins.append(margin_mm)
+        return real(report, margin_mm, max_side_mm)[:1]
+
+    monkeypatch.setattr(repair_module, "make_engine", lambda name: _NoChangeEngine())
+    monkeypatch.setattr(repair_module, "windows_from_drc", recording_windows)
+    repair(tiny_board, str(tmp_path / "r.kicad_pcb"), read_board(tiny_board), load_config(tiny_board),
+           ("nochange",), str(tmp_path), time.monotonic() + 600)
+    assert margins == [3.0, 8.0]

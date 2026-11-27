@@ -58,10 +58,17 @@ def _clip(b: Box, outline: Box) -> Box:
     return Box(max(b.x0, outline.x0), max(b.y0, outline.y0), min(b.x1, outline.x1), min(b.y1, outline.y1))
 
 
+REPAIR_MARGINS_MM: tuple[float, ...] = (3.0, 8.0)
+
+
 def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig, engines: tuple[str, ...],
            work_dir: str, deadline: float, rounds: int = 2) -> RepairResult:
     """Copies board_path to out_path and runs each engine on each window there; up to `rounds` rounds, stopping once
     the board is clean or the deadline has passed. The windows are clipped to the board outline.
+
+    Round r grows its windows by REPAIR_MARGINS_MM[r] (the last value repeats): a problem left by a small window is
+    retried in a larger one, whose edge cuts the tracks crossing it farther from the crowded area, where a gridded
+    engine can rejoin them.
 
     A window's result is kept only when it makes the board better: after it the DRC must find no more errors than
     before and fewer errors and unconnected items together. Otherwise the board goes back to its state before that
@@ -80,9 +87,10 @@ def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig,
         if time.monotonic() >= deadline:
             notes.append("repair stopped: no time left in the budget")
             break
-        windows = [_clip(w, model.outline) for w in windows_from_drc(drc)]
-        notes.append(f"repair round {r + 1}: {len(windows)} window(s) for {len(drc.unconnected)} unconnected item(s) "
-                     f"and {len(drc.errors)} DRC error(s)")
+        margin = REPAIR_MARGINS_MM[min(r, len(REPAIR_MARGINS_MM) - 1)]
+        windows = [_clip(w, model.outline) for w in windows_from_drc(drc, margin_mm=margin)]
+        notes.append(f"repair round {r + 1}: {len(windows)} window(s) with a {margin:g} mm margin for "
+                     f"{len(drc.unconnected)} unconnected item(s) and {len(drc.errors)} DRC error(s)")
         for i, w in enumerate(windows):
             for name in engines:
                 if time.monotonic() >= deadline:
