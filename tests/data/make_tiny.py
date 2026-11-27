@@ -1,7 +1,8 @@
 """Builds the tiny test board of kicad-pnr (plan Task 2) and checks it.
 
 2 copper layers, 40 x 30 mm at (100, 100) mm. Locked: the headers J1 and J2, the ISO_A / ISO_B pair (routed J2 to R3)
-and the VCC backbone (J1.1 to U1.8). Everything else is left unrouted; a GND zone covers B.Cu. The net "/sub/SIG 5"
+and the VCC backbone (J1.1 to U1.8). Everything else is left unrouted; a GND zone covers B.Cu, with solid pad connections (with thermal
+reliefs, an autorouted GND track on B.Cu can leave a THT pad's spokes on an isolated island). The net "/sub/SIG 5"
 carries a sheet path and a space. The checks at the end run on a filled copy: no DRC error, the nets with unconnected
 items are exactly the expected ones, every segment is at a multiple of 45 degrees.
 Usage: python3 tests/data/make_tiny.py <out dir>   (writes tiny.kicad_pcb, .kicad_pro, .kicad_dru, .pnr.toml)
@@ -116,7 +117,7 @@ def build(path: str) -> None:
     zone.SetNet(nets["GND"])
     zone.SetZoneName("GND_BOTTOM")
     zone.SetMinThickness(pcbnew.FromMM(0.2))
-    zone.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL)
+    zone.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
     outline = zone.Outline()
     outline.NewOutline()
     for x, y in ((X0 + 0.5, Y0 + 0.5), (X0 + W - 0.5, Y0 + 0.5), (X0 + W - 0.5, Y0 + H - 0.5), (X0 + 0.5, Y0 + H - 0.5)):

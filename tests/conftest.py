@@ -30,3 +30,24 @@ def tiny_board(tmp_path) -> str:
 @pytest.fixture
 def f7_board(tmp_path) -> str:
     return copy_set("f7_run8", "f7", str(tmp_path))
+
+
+@pytest.fixture
+def tiny_config(tiny_board):
+    from kicad_pnr.config import load_config
+
+    return load_config(tiny_board)
+
+
+@pytest.fixture
+def tiny_job(tiny_board, tmp_path):
+    import time
+
+    from kicad_pnr.config import load_config
+    from kicad_pnr.engines.base import RouteJob
+    from kicad_pnr.kicad.read import read_board
+
+    work = tmp_path / "work"
+    work.mkdir()
+    return RouteJob(tiny_board, read_board(tiny_board), load_config(tiny_board), str(work), None, 1,
+                    time.monotonic() + 600)

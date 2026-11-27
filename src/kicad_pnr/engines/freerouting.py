@@ -1,0 +1,238 @@
+"""Freerouting engine (design 6.8): DSN out, Freerouting as a separate process, SES back in, change set by diff.
+
+Freerouting is GPL-3.0 and is only ever run as a separate process. Version 2.x collects usage data unless told not
+to: the command line always disables it, together with the GUI. Freerouting is not deterministic, so `attempts`
+copies run in parallel and the best imported result wins on (unconnected items, DRC errors, vias, track length).
+"""
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import time
+
+from kicad_pnr.config import PnrConfig
+from kicad_pnr.engines.base import EngineResult, RouteJob
+from kicad_pnr.geometry import diff_models
+from kicad_pnr.kicad.drc import run_drc
+from kicad_pnr.kicad.files import copy_board, project_file
+from kicad_pnr.kicad.fill import fill_board, fill_zones
+from kicad_pnr.kicad.keepouts import add_keepouts_to_board
+from kicad_pnr.kicad.project import class_of, read_net_settings
+from kicad_pnr.kicad.read import read_board
+from kicad_pnr.kicad.worker import run_in_kicad
+from kicad_pnr.model import BoardModel, ChangeSet
+from kicad_pnr.stages.check import critical_nets
+
+ISOLATION_MARGIN_MM: float = 0.5
+
+
+def jar_version(jar_path: str) -> tuple[int, int, int]:
+    """(major, minor, patch) from a jar named freerouting-X.Y.Z.jar; ValueError otherwise."""
+    m = re.fullmatch(r"freerouting-(\d+)\.(\d+)\.(\d+)\.jar", os.path.basename(jar_path))
+    if not m:
+        raise ValueError(f"{jar_path}: expected a jar named freerouting-X.Y.Z.jar")
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def freerouting_command(config: PnrConfig, dsn: str, ses: str, threads: int) -> list[str]:
+    """The command line of one Freerouting run. 2.x: no GUI, no usage data, max_passes; 1.x: the old -mp flag."""
+    jar = os.path.expanduser(config.routing.freerouting_jar)
+    passes = config.routing.freerouting_passes
+    if jar_version(jar)[0] >= 2:
+        return [config.routing.java, "-jar", jar, "--gui.enabled=false",
+                "--usage_and_diagnostic_data.disable_analytics=true", "-de", dsn, "-do", ses,
+                f"--router.autorouter.max_passes={passes}", "-mt", str(threads)]
+    return [config.routing.java, "-jar", jar, "-de", dsn, "-do", ses, "-mp", str(passes)]
+
+
+def _prepare_in_kicad(path: str, dsn_path: str, keep_unlocked: bool, iso_nets: frozenset[str],
+                      iso_mm: float | None, exempt_refs: tuple[str, ...]) -> tuple[str, ...]:
+    """Runs in the KiCad child on a throw-away copy: outer pours out, pour-only rule areas out, isolation keep-outs in,
+    fill, DSN export. From prototypes/route_dsn.py and prototypes/iso_keepout.py."""
+    import pcbnew
+
+    board = pcbnew.LoadBoard(path)
+    pours = rule_areas = 0
+    for zone in list(board.Zones()):
+        if zone.GetIsRuleArea():
+            if not zone.GetDoNotAllowTracks() and not zone.GetDoNotAllowVias():
+                board.Remove(zone)
+                rule_areas += 1
+        elif zone.GetLayer() in (pcbnew.F_Cu, pcbnew.B_Cu):
+            board.Remove(zone)
+            pours += 1
+    locked = 0
+    if keep_unlocked:
+        for t in board.GetTracks():
+            if not t.IsLocked():
+                t.SetLocked(True)
+                locked += 1
+    areas = deleted = 0
+    if iso_mm is not None and iso_nets:
+        areas, deleted = add_keepouts_to_board(board, iso_nets, iso_mm, ISOLATION_MARGIN_MM, exempt_refs)
+    fill_board(board)
+    if not pcbnew.ExportSpecctraDSN(board, dsn_path):
+        raise RuntimeError(f"DSN export failed for {path}")
+    return (f"DSN: {pours} outer pour(s) and {rule_areas} pour-only rule area(s) left out, {locked} unlocked item(s) "
+            f"protected, {areas} isolation keep-out(s), {deleted} item(s) inside them deleted",)
+
+
+def _empty_pins(dsn_path: str, nets: frozenset[str]) -> int:
+    """Empties the pin list of every net of `nets` in the DSN text, so that Freerouting leaves those nets alone."""
+    with open(dsn_path, encoding="utf-8") as fh:
+        text = fh.read()
+    emptied = 0
+
+    def repl(m: re.Match[str]) -> str:
+        nonlocal emptied
+        if m.group(1).strip('"') in nets:
+            emptied += 1
+            return f"(net {m.group(1)}\n      (pins)"
+        return m.group(0)
+
+    text = re.sub(r'\(net ("[^"]*"|\S+)\s*\(pins [^)]*\)', repl, text)
+    with open(dsn_path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    return emptied
+
+
+def prepare_dsn(board_path: str, dsn_path: str, model: BoardModel, config: PnrConfig) -> tuple[str, ...]:
+    """Writes the DSN of board_path for Freerouting. The board itself is not changed: a copy next to the DSN gets the
+    autoroute widths in its project file, the isolation keep-outs and the other preparations. Returns notes."""
+    src = os.path.join(os.path.dirname(os.path.abspath(dsn_path)), "dsn-source.kicad_pcb")
+    copy_board(board_path, src)
+    widths = config.routing.autoroute_width
+    if widths:
+        pro = project_file(src, ".kicad_pro")
+        with open(pro, encoding="utf-8") as fh:
+            data = json.load(fh)
+        for c in data.get("net_settings", {}).get("classes", []):
+            if c.get("name") in widths:
+                c["track_width"] = widths[c["name"]]
+        with open(pro, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    complete, _ = critical_nets(model, config)
+    c = config.critical
+    iso_nets = frozenset(n for n in complete if model.net_class_of.get(n) in c.complete_netclasses)
+    notes = run_in_kicad(_prepare_in_kicad, src, os.path.abspath(dsn_path), config.routing.keep_unlocked_copper,
+                         iso_nets, c.isolation_mm, c.isolation_exempt_footprints)
+    emptied = _empty_pins(dsn_path, complete)
+    return notes + (f"DSN: {emptied} complete net(s) left out of the routing",)
+
+
+def _import_in_kicad(path: str, ses_path: str, via_sizes: dict[str, tuple[float, float]]) -> int:
+    """Runs in the KiCad child: SES import, then every via with an annular width below the board minimum gets its net
+    class via size (Freerouting 2.6 sessions gave annular width 0 on wide-class vias, design L9)."""
+    import pcbnew
+
+    board = pcbnew.LoadBoard(path)
+    if not pcbnew.ImportSpecctraSES(board, ses_path):
+        raise RuntimeError(f"SES import failed: {ses_path}")
+    min_annular = board.GetDesignSettings().m_ViasMinAnnularWidth
+    fixed = 0
+    for t in board.GetTracks():
+        if t.Type() != pcbnew.PCB_VIA_T:
+            continue
+        if (t.GetWidth(pcbnew.F_Cu) - t.GetDrillValue()) // 2 < min_annular and t.GetNetname() in via_sizes:
+            diameter, drill = via_sizes[t.GetNetname()]
+            t.SetWidth(pcbnew.FromMM(diameter))
+            t.SetDrill(pcbnew.FromMM(drill))
+            fixed += 1
+    pcbnew.SaveBoard(path, board)
+    return fixed
+
+
+def import_session(board_path: str, ses_path: str, out_path: str) -> int:
+    """Copies board_path to out_path and imports the Freerouting session there. Returns the number of vias given their
+    net class size because their annular width was below the board minimum."""
+    copy_board(board_path, out_path)
+    classes, patterns = read_net_settings(project_file(board_path, ".kicad_pro"))
+    nets = run_in_kicad(_net_names_in_kicad, board_path)
+    sizes = {}
+    for net in nets:
+        cls = classes.get(class_of(net, patterns)) or classes.get("Default")
+        if cls is not None:
+            sizes[net] = (cls.via_diameter, cls.via_drill)
+    return run_in_kicad(_import_in_kicad, out_path, ses_path, sizes)
+
+
+def _net_names_in_kicad(path: str) -> list[str]:
+    import pcbnew
+
+    board = pcbnew.LoadBoard(path)
+    return [str(name) for name in board.GetNetsByName().keys() if str(name)]
+
+
+def _track_length(model: BoardModel) -> float:
+    return sum(math.hypot(t.x1 - t.x0, t.y1 - t.y0) for t in model.tracks)
+
+
+class FreeroutingEngine:
+    name: str = "freerouting"
+
+    def route(self, job: RouteJob) -> EngineResult:
+        start = time.monotonic()
+        cfg = job.config
+        jar = os.path.expanduser(cfg.routing.freerouting_jar)
+        reason = ""
+        if not os.path.exists(jar):
+            reason = f"jar not found: {jar}"
+        elif not (os.path.exists(cfg.routing.java) or shutil.which(cfg.routing.java)):
+            reason = f"java not found: {cfg.routing.java}"
+        else:
+            try:
+                jar_version(jar)
+            except ValueError as e:
+                reason = str(e)
+        if not reason and time.monotonic() >= job.deadline:
+            reason = "no time left in the budget"
+        if reason:
+            return EngineResult(ChangeSet(), time.monotonic() - start, (), (f"freerouting not run: {reason}",))
+        work = os.path.join(job.work_dir, "freerouting")
+        os.makedirs(work, exist_ok=True)
+        dsn = os.path.join(work, "board.dsn")
+        notes = list(prepare_dsn(job.board_path, dsn, job.model, cfg))
+        attempts = cfg.run.attempts
+        threads = max(1, ((os.cpu_count() or 2) - 1) // attempts)
+        runs = []
+        for i in range(attempts):
+            ses = os.path.join(work, f"attempt{i}.ses")
+            log = os.path.join(work, f"attempt{i}.log")
+            with open(log, "w", encoding="utf-8") as fh:
+                proc = subprocess.Popen(freerouting_command(cfg, dsn, ses, threads), cwd=work, stdout=fh,
+                                        stderr=subprocess.STDOUT)
+            runs.append((proc, ses, log))
+        while any(p.poll() is None for p, _, _ in runs):
+            if time.monotonic() >= job.deadline:
+                for p, _, _ in runs:
+                    if p.poll() is None:
+                        p.kill()
+                notes.append("freerouting: the time budget ran out, unfinished attempts were killed")
+                break
+            time.sleep(1.0)
+        for p, _, _ in runs:
+            p.wait()
+        best: tuple[tuple[float, ...], BoardModel, int] | None = None
+        for i, (proc, ses, _) in enumerate(runs):
+            if not (os.path.exists(ses) and os.path.getsize(ses) > 0):
+                notes.append(f"freerouting attempt {i}: no session written (exit code {proc.returncode})")
+                continue
+            out = os.path.join(work, f"routed{i}.kicad_pcb")
+            fixed = import_session(job.board_path, ses, out)
+            fill_zones(out)
+            drc = run_drc(out, os.path.join(work, f"routed{i}-drc.json"))
+            routed = read_board(out)
+            score = (len(drc.unconnected), len(drc.errors), len(routed.vias), _track_length(routed))
+            notes.append(f"freerouting attempt {i}: {len(drc.unconnected)} unconnected, {len(drc.errors)} DRC errors, "
+                         f"{len(routed.vias)} vias, {fixed} via(s) resized to their class")
+            if best is None or score < best[0]:
+                best = (score, routed, i)
+        logs = tuple(log for _, _, log in runs)
+        if best is None:
+            return EngineResult(ChangeSet(), time.monotonic() - start, logs, tuple(notes))
+        changes, missing = diff_models(job.model, best[1])
+        notes.append(f"freerouting: attempt {best[2]} kept; {missing} locked item(s) not found after the import "
+                     f"(kept from the input)")
+        return EngineResult(changes, time.monotonic() - start, logs, tuple(notes))

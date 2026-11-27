@@ -1,0 +1,59 @@
+"""Freerouting engine: DSN preparation, command line, keep-outs, SES import."""
+import re
+from dataclasses import replace
+
+import pytest
+
+from conftest import requires_freerouting
+from kicad_pnr.config import load_config
+from kicad_pnr.engines.freerouting import FreeroutingEngine, freerouting_command, jar_version, prepare_dsn
+from kicad_pnr.kicad.apply import apply_changes
+from kicad_pnr.kicad.drc import run_drc
+from kicad_pnr.kicad.fill import fill_zones
+from kicad_pnr.kicad.keepouts import add_isolation_keepouts, remove_pnr_keepouts
+from kicad_pnr.kicad.read import read_board
+
+
+def test_jar_version_from_name():
+    assert jar_version("/x/freerouting-2.6.0.jar") == (2, 6, 0)
+    with pytest.raises(ValueError):
+        jar_version("/x/router.jar")
+
+
+def test_command_line_disables_analytics(tiny_config):
+    cmd = freerouting_command(tiny_config, "a.dsn", "a.ses", 3)
+    assert "--usage_and_diagnostic_data.disable_analytics=true" in cmd and "--gui.enabled=false" in cmd
+    old = replace(tiny_config, routing=replace(tiny_config.routing, freerouting_jar="/x/freerouting-1.9.0.jar"))
+    assert "-mp" in freerouting_command(old, "a.dsn", "a.ses", 3)
+
+
+def test_dsn_protects_locked_copper_and_skips_complete_nets(tiny_board, tmp_path):
+    dsn = str(tmp_path / "t.dsn")
+    prepare_dsn(tiny_board, dsn, read_board(tiny_board), load_config(tiny_board))
+    text = open(dsn).read()
+    wire_types = re.findall(r"\(wire \(path [^)]*\)\(net [^)]*\)\(type (\w+)\)\)", text)
+    assert wire_types and set(wire_types) <= {"fix", "protect"}
+    assert re.search(r'\(net "?ISO_A"?\s*\(pins\s*\)', text)
+
+
+def test_isolation_keepouts_on_both_layers(tiny_board):
+    assert add_isolation_keepouts(tiny_board, frozenset({"ISO_A", "ISO_B"}), 1.0, 0.5, ("J2", "R3")) == 2
+    assert remove_pnr_keepouts(tiny_board) == 2
+
+
+def test_missing_jar_gives_empty_result(tiny_job):
+    job = replace(tiny_job, config=replace(tiny_job.config, routing=replace(tiny_job.config.routing,
+                                                                             freerouting_jar="/nope/freerouting-2.6.0.jar")))
+    res = FreeroutingEngine().route(job)
+    assert res.changes.is_empty() and any("freerouting not run" in n for n in res.notes)
+
+
+@requires_freerouting
+@pytest.mark.freerouting
+def test_tiny_routes_completely(tiny_job, tmp_path):
+    res = FreeroutingEngine().route(tiny_job)
+    out = str(tmp_path / "routed.kicad_pcb")
+    apply_changes(tiny_job.board_path, out, res.changes)
+    fill_zones(out)
+    r = run_drc(out, str(tmp_path / "drc.json"))
+    assert r.errors == () and r.unconnected == ()
