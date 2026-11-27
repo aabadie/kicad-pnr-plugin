@@ -41,4 +41,8 @@ def make_engine(name: str) -> Engine:
         from kicad_pnr.engines.freerouting import FreeroutingEngine
 
         return FreeroutingEngine()
+    if name == "pathfinder":
+        from kicad_pnr.engines.pathfinder import PathfinderEngine
+
+        return PathfinderEngine()
     raise ValueError(f"unknown engine {name!r} (known: {', '.join(ENGINE_NAMES)})")

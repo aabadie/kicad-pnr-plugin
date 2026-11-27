@@ -1,0 +1,937 @@
+"""PathFinder engine (design 6.9): the port of prototypes/pf_route.py, parameterised.
+
+Negotiated congestion (McMurchie and Ebeling, 1995) on a two-layer grid inside one window:
+1. Rip: unlocked tracks and vias of the nets present in the window are removed inside it; tracks that cross the
+   window edge are cut there and their outer part kept. Locked copper, the complete critical nets and pads stay.
+2. Connections: the zones are filled with the project rules, the outer pours emptied, and the KiCad DRC lists the
+   missing links; those with an item in the routing area are routed here.
+3. Every connection is routed by A* over (cell, layer, direction) through cells other nets already use if needed, at
+   the cost (1 + history) x (1 + pressure x present use). After each pass the shared cells raise their history, the
+   pressure grows and the nets in conflict (and those passing close to a conflict) are routed again. A net occupies
+   the cells within half its width plus half the clearance of its centre line, so nets that share no cell keep the
+   clearance. An item of a plane net (a zone on an inner layer) that misses its connection drops a via into its
+   plane where the via blocks nobody; no via ever stands on an SMD pad.
+4. Output: tracks at multiples of 45 degrees (grid steps merged), vias at the layer changes.
+
+The algorithm and its constants are those of the prototype; what was specific to the F7 is now in the settings: the
+routing width of each net class, the isolation nets and distance, the fixed (complete) nets and the seed.
+"""
+import fnmatch
+import heapq
+import json
+import math
+import os
+import random
+import subprocess
+import tempfile
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import ndimage
+
+from kicad_pnr.config import PnrConfig
+from kicad_pnr.engines.base import EngineResult, RouteJob
+from kicad_pnr.geometry import diff_models
+from kicad_pnr.kicad.files import copy_board
+from kicad_pnr.kicad.fill import fill_board
+from kicad_pnr.kicad.read import read_board
+from kicad_pnr.kicad.worker import run_in_kicad
+from kicad_pnr.model import BoardModel, ChangeSet
+from kicad_pnr.stages.check import critical_nets
+
+DIRS: list[tuple[int, int]] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+Point = tuple[float, float]
+
+
+@dataclass(frozen=True)
+class PathfinderSettings:
+    step_mm: float
+    margin_mm: float
+    via_diameter_mm: float
+    via_drill_mm: float
+    hole_gap_mm: float
+    via_cost: float
+    bend: float
+    pf0: float
+    pf_grow: float
+    hf: float
+    pf_max: float
+    neigh_mm: float
+    delta_mm: float
+    delta_hard_mm: float
+    widths: Mapping[str, float]
+    fixed_nets: frozenset[str]
+    isolation_nets: frozenset[str]
+    isolation_mm: float | None
+    iterations: int
+    seed: int
+
+
+def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> PathfinderSettings:
+    """The prototype's constants, with the routing width of each class (autoroute_width or the class width), the via
+    of the configuration or of the Default class, the complete nets fixed and the isolation nets of the complete
+    netclasses."""
+    widths = {name: float(config.routing.autoroute_width.get(name, c.track_width)) for name, c in model.net_classes.items()}
+    default = model.net_classes.get("Default")
+    via_d = config.routing.via_diameter_mm or (default.via_diameter if default else 0.5)
+    via_drill = config.routing.via_drill_mm or (default.via_drill if default else 0.3)
+    complete, _ = critical_nets(model, config)
+    iso = frozenset(n for n in complete if model.net_class_of.get(n) in config.critical.complete_netclasses)
+    return PathfinderSettings(step_mm=config.routing.grid_mm, margin_mm=2.0, via_diameter_mm=via_d, via_drill_mm=via_drill,
+                              hole_gap_mm=0.26, via_cost=15.0, bend=0.4, pf0=0.5, pf_grow=1.3, hf=0.5, pf_max=1000.0,
+                              neigh_mm=0.5, delta_mm=0.03, delta_hard_mm=0.02, widths=widths, fixed_nets=complete,
+                              isolation_nets=iso, isolation_mm=config.critical.isolation_mm,
+                              iterations=config.routing.pathfinder_iterations, seed=seed)
+
+
+def disk(r_cells: float) -> np.ndarray:
+    n = int(math.ceil(r_cells))
+    yy, xx = np.mgrid[-n:n + 1, -n:n + 1]
+    return (xx * xx + yy * yy) <= r_cells * r_cells + 1e-9
+
+
+class _Router:
+    """The prototype's PF class: runs inside a KiCad child, on a copy of the board, for one window."""
+
+    def __init__(self, path: str, zone: tuple[float, float, float, float], s: PathfinderSettings):
+        import pcbnew
+
+        self.pcbnew = pcbnew
+        self.s = s
+        self.log: list[str] = []
+        self.path = path
+        self.zone = zone
+        self.layers = (pcbnew.F_Cu, pcbnew.B_Cu)
+        self.b = pcbnew.LoadBoard(path)
+        pro = json.load(open(os.path.splitext(path)[0] + ".kicad_pro", encoding="utf-8"))
+        self.class_clear = {c["name"]: c["clearance"] for c in pro["net_settings"]["classes"]}
+        self.patterns = [(q["pattern"], q["netclass"]) for q in pro["net_settings"].get("netclass_patterns") or []]
+        x0, y0, x1, y1 = zone
+        st = s.step_mm
+        self.x0, self.y0 = round(x0 - s.margin_mm, 1), round(y0 - s.margin_mm, 1)
+        self.nx = int(round((x1 + s.margin_mm - self.x0) / st)) + 1
+        self.ny = int(round((y1 + s.margin_mm - self.y0) / st)) + 1
+        self.xs = self.x0 + st * np.arange(self.nx)
+        self.ys = self.y0 + st * np.arange(self.ny)
+        e = self.b.GetBoardEdgesBoundingBox()
+        tm = pcbnew.ToMM
+        self.edge = (tm(e.GetLeft()), tm(e.GetTop()), tm(e.GetRight()), tm(e.GetBottom()))
+
+    # ---------------------------------------------------------------- classes
+    def cls(self, netname: str) -> str:
+        for pat, c in self.patterns:
+            if fnmatch.fnmatchcase(str(netname), pat):
+                return c
+        return "Default"
+
+    def clr(self, netname: str) -> float:
+        if self.s.isolation_mm is not None and str(netname) in self.s.isolation_nets:
+            return self.s.isolation_mm
+        return self.class_clear.get(self.cls(netname), 0.15)
+
+    def width(self, netname: str) -> float:
+        return self.s.widths.get(self.cls(netname), self.s.widths.get("Default", 0.15))
+
+    def in_zone(self, x: float, y: float) -> bool:
+        return self.zone[0] <= x <= self.zone[2] and self.zone[1] <= y <= self.zone[3]
+
+    def reachable(self, it: object) -> bool:
+        pcbnew, tm = self.pcbnew, self.pcbnew.ToMM
+        if isinstance(it, pcbnew.PAD) or it.Type() == pcbnew.PCB_VIA_T:
+            c = it.GetPosition()
+            return self.in_area(tm(c.x), tm(c.y))
+        return any(self.in_area(tm(v.x), tm(v.y)) for v in (it.GetStart(), it.GetEnd()))
+
+    def in_area(self, x: float, y: float) -> bool:
+        return self.x0 <= x <= self.xs[-1] and self.y0 <= y <= self.ys[-1]
+
+    # ---------------------------------------------------------------- rasterising
+    def window(self, l: float, t: float, r: float, bt: float) -> tuple[int, int, int, int]:
+        st = self.s.step_mm
+        return (max(0, int(math.floor((l - self.x0) / st))), min(self.nx, int(math.ceil((r - self.x0) / st)) + 1),
+                max(0, int(math.floor((t - self.y0) / st))), min(self.ny, int(math.ceil((bt - self.y0) / st)) + 1))
+
+    def capsule(self, mask: np.ndarray, ax: float, ay: float, bx: float, by: float, m: float) -> None:
+        i0, i1, j0, j1 = self.window(min(ax, bx) - m, min(ay, by) - m, max(ax, bx) + m, max(ay, by) + m)
+        if i0 >= i1 or j0 >= j1:
+            return
+        X, Y = np.meshgrid(self.xs[i0:i1], self.ys[j0:j1])
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        u = np.zeros_like(X) if l2 == 0 else np.clip(((X - ax) * dx + (Y - ay) * dy) / l2, 0.0, 1.0)
+        mask[j0:j1, i0:i1] |= (X - ax - u * dx) ** 2 + (Y - ay - u * dy) ** 2 <= m * m
+
+    def ring(self, ch: object) -> tuple[list[Point], tuple[int, int, int, int] | None, np.ndarray | None]:
+        tm = self.pcbnew.ToMM
+        pts = [(tm(ch.CPoint(i).x), tm(ch.CPoint(i).y)) for i in range(ch.PointCount())]
+        if not pts:
+            return pts, None, None
+        i0, i1, j0, j1 = self.window(min(p[0] for p in pts), min(p[1] for p in pts),
+                                     max(p[0] for p in pts), max(p[1] for p in pts))
+        if i0 >= i1 or j0 >= j1:
+            return pts, None, None
+        X, Y = np.meshgrid(self.xs[i0:i1], self.ys[j0:j1])
+        inside = np.zeros_like(X, dtype=bool)
+        for (xa, ya), (xb, yb) in zip(pts, pts[1:] + pts[:1]):
+            cond = (ya > Y) != (yb > Y)
+            xint = (xb - xa) * (Y - ya) / ((yb - ya) if yb != ya else 1e-12) + xa
+            inside ^= cond & (X < xint)
+        return pts, (i0, i1, j0, j1), inside
+
+    def poly(self, mask: np.ndarray, s: object) -> None:
+        for k in range(s.OutlineCount()):
+            _, w, inside = self.ring(s.Outline(k))
+            if w is None:
+                continue
+            i0, i1, j0, j1 = w
+            for h in range(s.HoleCount(k)):
+                _, wh, ih = self.ring(s.Hole(k, h))
+                if wh is None:
+                    continue
+                a0, a1, b0, b1 = wh
+                inside[b0 - j0:b1 - j0, a0 - i0:a1 - i0] &= ~ih
+            mask[j0:j1, i0:i1] |= inside
+
+    def pad_mask(self, mask: np.ndarray, p: object, layer: int, grow: float) -> None:
+        pcbnew = self.pcbnew
+        s = pcbnew.SHAPE_POLY_SET()
+        p.TransformShapeToPolygon(s, layer, pcbnew.FromMM(max(grow, 0.0)), pcbnew.FromMM(0.005), pcbnew.ERROR_OUTSIDE)
+        self.poly(mask, s)
+
+    # ---------------------------------------------------------------- step 1: rip
+    def rip(self, nets: set[int]) -> int:
+        pcbnew, tm, fm = self.pcbnew, self.pcbnew.ToMM, self.pcbnew.FromMM
+        removed = 0
+        zx0, zy0, zx1, zy1 = self.zone
+        for t in list(self.b.GetTracks()):
+            if t.IsLocked() or t.GetNetCode() not in nets:
+                continue
+            if t.Type() == pcbnew.PCB_VIA_T:
+                if self.in_zone(tm(t.GetPosition().x), tm(t.GetPosition().y)):
+                    self.b.Delete(t)
+                    removed += 1
+                continue
+            a = (tm(t.GetStart().x), tm(t.GetStart().y))
+            z = (tm(t.GetEnd().x), tm(t.GetEnd().y))
+            ia, iz = self.in_zone(*a), self.in_zone(*z)
+            dx, dy = z[0] - a[0], z[1] - a[1]
+            t0, t1 = 0.0, 1.0
+            ok = True
+            for p_, q_ in ((-dx, a[0] - zx0), (dx, zx1 - a[0]), (-dy, a[1] - zy0), (dy, zy1 - a[1])):
+                if abs(p_) < 1e-12:
+                    if q_ < 0:
+                        ok = False
+                else:
+                    r = q_ / p_
+                    if p_ < 0:
+                        t0 = max(t0, r)
+                    else:
+                        t1 = min(t1, r)
+            if not ok or t0 > t1:
+                continue
+            if ia and iz:
+                self.b.Delete(t)
+                removed += 1
+                continue
+            pa = (a[0] + dx * t0, a[1] + dy * t0)
+            pz = (a[0] + dx * t1, a[1] + dy * t1)
+            if not ia and not iz:
+                t2 = pcbnew.PCB_TRACK(self.b)
+                t2.SetLayer(t.GetLayer())
+                t2.SetWidth(t.GetWidth())
+                t2.SetNet(t.GetNet())
+                t2.SetStart(pcbnew.VECTOR2I(fm(pz[0]), fm(pz[1])))
+                t2.SetEnd(t.GetEnd())
+                self.b.Add(t2)
+                t.SetEnd(pcbnew.VECTOR2I(fm(pa[0]), fm(pa[1])))
+            elif ia:
+                t.SetStart(pcbnew.VECTOR2I(fm(pz[0]), fm(pz[1])))
+            else:
+                t.SetEnd(pcbnew.VECTOR2I(fm(pa[0]), fm(pa[1])))
+            removed += 1
+        return removed
+
+    # ---------------------------------------------------------------- step 2: connections
+    def connections(self) -> list[dict[str, object]]:
+        """Missing links, with the inner planes filled and the outer pours empty."""
+        pcbnew = self.pcbnew
+        fill_board(self.b)
+        for z in self.b.Zones():
+            if not z.GetIsRuleArea() and (z.IsOnLayer(self.layers[0]) or z.IsOnLayer(self.layers[1])):
+                z.UnFill()
+        pcbnew.SaveBoard(self.path, self.b)
+        out = os.path.join(tempfile.mkdtemp(prefix="pnr-pf-"), "drc.json")
+        subprocess.run(["kicad-cli", "pcb", "drc", "--format", "json", "-o", out, self.path], capture_output=True,
+                       check=False)
+        self.b = pcbnew.LoadBoard(self.path)
+        self.b.BuildConnectivity()
+        with open(out, encoding="utf-8") as fh:
+            return json.load(fh)["unconnected_items"]
+
+    def item(self, uid: str) -> object:
+        for f in self.b.GetFootprints():
+            for p in f.Pads():
+                if p.m_Uuid.AsString() == uid:
+                    return p
+        for t in self.b.GetTracks():
+            if t.m_Uuid.AsString() == uid:
+                return t
+        return None
+
+    def plane_zones(self) -> dict[int, list[tuple[int, object]]]:
+        """Net code -> [(layer, zone)] of the copper zones on the inner layers."""
+        inner = [int(layer) for layer in self.b.GetEnabledLayers().CuStack() if int(layer) not in self.layers]
+        out: dict[int, list[tuple[int, object]]] = {}
+        for z in self.b.Zones():
+            if z.GetIsRuleArea() or z.GetNetCode() <= 0:
+                continue
+            for layer in inner:
+                if z.IsOnLayer(layer):
+                    out.setdefault(z.GetNetCode(), []).append((layer, z))
+        return out
+
+    def plane_goal(self, zones: list[tuple[int, object]]) -> np.ndarray:
+        """Cells where a via of the net lands inside its filled inner copper (half a via and 0.15 mm to spare)."""
+        m = np.zeros((self.ny, self.nx), dtype=bool)
+        for layer, z in zones:
+            self.poly(m, z.GetFilledPolysList(layer))
+        r = int(math.ceil((self.s.via_diameter_mm / 2 + 0.15) / self.s.step_mm))
+        m = ndimage.binary_erosion(m, structure=disk(r), border_value=0)
+        return m.ravel()
+
+    def plane_joined(self, nc: int, zones: list[tuple[int, object]]) -> dict[str, object]:
+        """uuid -> item of the copper of net nc joined to its inner plane: everything connected to a via or a through
+        pad of the net that stands inside the plane's filled copper."""
+        pcbnew = self.pcbnew
+
+        def in_fill(pos: object) -> bool:
+            return any(z.GetFilledPolysList(layer).Contains(pos) for layer, z in zones)
+
+        seeds = [t for t in self.b.GetTracks()
+                 if t.Type() == pcbnew.PCB_VIA_T and t.GetNetCode() == nc and in_fill(t.GetPosition())]
+        seeds += [p for f in self.b.GetFootprints() for p in f.Pads()
+                  if p.GetNetCode() == nc and p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH and in_fill(p.GetPosition())]
+        joined: dict[str, object] = {}
+        for sd in seeds:
+            if sd.m_Uuid.AsString() not in joined:
+                for x in self.cluster(sd):
+                    joined[x.m_Uuid.AsString()] = x
+        return joined
+
+    def describe(self, it: object) -> str:
+        pcbnew, tm = self.pcbnew, self.pcbnew.ToMM
+        if isinstance(it, pcbnew.PAD):
+            c = it.GetPosition()
+            return f"{it.GetParentFootprint().GetReference()}.{it.GetNumber()} [{it.GetNetname()}] ({tm(c.x):.2f},{tm(c.y):.2f})"
+        if it.Type() == pcbnew.PCB_VIA_T:
+            c = it.GetPosition()
+            return f"via [{it.GetNetname()}] ({tm(c.x):.2f},{tm(c.y):.2f})"
+        a, z = it.GetStart(), it.GetEnd()
+        return (f"track [{it.GetNetname()}] {'F' if it.GetLayer() == self.layers[0] else 'B'} "
+                f"({tm(a.x):.2f},{tm(a.y):.2f})-({tm(z.x):.2f},{tm(z.y):.2f})")
+
+    def cluster(self, it: object) -> list[object]:
+        """Every pad, track and via joined to it by copper (zones aside)."""
+        con = self.b.GetConnectivity()
+        nc = it.GetNetCode()
+        seen = {it.m_Uuid.AsString(): it}
+        todo = [it]
+        while todo:
+            x = todo.pop()
+            for y in list(con.GetConnectedTracks(x)) + list(con.GetConnectedPads(x)):
+                u = y.m_Uuid.AsString()
+                if u not in seen and y.GetNetCode() == nc:
+                    seen[u] = y
+                    todo.append(y)
+        return list(seen.values())
+
+    def terminal(self, it: object, w: float, passable: np.ndarray) -> dict[int, np.ndarray]:
+        """Start / end cells of a connection: those of the item and of all the copper already joined to it."""
+        res: dict[int, list[np.ndarray]] = {}
+        for x in self.cluster(it):
+            if not self.reachable(x):
+                continue
+            if isinstance(x, self.pcbnew.PAD):
+                parts = self.cells_of(x, w)
+            else:
+                near = self.cells_of(x, w)
+                exact = self.cells_of(x, w, 0.005)
+                parts = {}
+                for L in set(near) | set(exact):
+                    a = near.get(L, np.zeros(0, dtype=np.int64))
+                    parts[L] = np.concatenate([exact.get(L, np.zeros(0, dtype=np.int64)), a[passable[L][a]]])
+            for L, cells in parts.items():
+                if len(cells):
+                    res.setdefault(L, []).append(cells)
+        return {L: np.unique(np.concatenate(v)) for L, v in res.items()}
+
+    def cells_of(self, it: object, w: float, r: float = 0.06) -> dict[int, np.ndarray]:
+        """Grid cells (per layer index) where a route of width w may start / end on item it."""
+        pcbnew, tm = self.pcbnew, self.pcbnew.ToMM
+        st = self.s.step_mm
+        res = {}
+        for L, layer in enumerate(self.layers):
+            m = np.zeros((self.ny, self.nx), dtype=bool)
+            if isinstance(it, pcbnew.PAD):
+                if not (it.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH) or it.IsOnLayer(layer)):
+                    continue
+                c = it.GetPosition()
+                bb = it.GetBoundingBox()
+                wx, wy = tm(bb.GetWidth()), tm(bb.GetHeight())
+                reach = max(0.0, min(0.3, (max(wx, wy) - min(wx, wy)) / 2))
+                if wx >= wy:
+                    self.capsule(m, tm(c.x) - reach, tm(c.y), tm(c.x) + reach, tm(c.y), 0.08)
+                else:
+                    self.capsule(m, tm(c.x), tm(c.y) - reach, tm(c.x), tm(c.y) + reach, 0.08)
+                if not m.any():
+                    i = int(round((tm(c.x) - self.x0) / st))
+                    j = int(round((tm(c.y) - self.y0) / st))
+                    if 0 <= i < self.nx and 0 <= j < self.ny:
+                        m[j, i] = True
+            elif it.Type() == pcbnew.PCB_VIA_T:
+                c = it.GetPosition()
+                self.capsule(m, tm(c.x), tm(c.y), tm(c.x), tm(c.y), r)
+            else:
+                if it.GetLayer() != layer:
+                    continue
+                self.capsule(m, tm(it.GetStart().x), tm(it.GetStart().y), tm(it.GetEnd().x), tm(it.GetEnd().y), r)
+            if m.any():
+                res[L] = np.flatnonzero(m)
+        return res
+
+    # ---------------------------------------------------------------- hard obstacles
+    def hard_masks(self, half: float) -> list[np.ndarray]:
+        """Per layer: the board-edge band where the centre of a track (or via) of half width `half` may not go."""
+        masks = []
+        for _ in self.layers:
+            m = np.zeros((self.ny, self.nx), dtype=bool)
+            e = self.pcbnew.ToMM(self.b.GetDesignSettings().m_CopperEdgeClearance) + half + self.s.delta_hard_mm
+            m[:, (self.xs < self.edge[0] + e) | (self.xs > self.edge[2] - e)] = True
+            m[(self.ys < self.edge[1] + e) | (self.ys > self.edge[3] - e), :] = True
+            masks.append(m)
+        return masks
+
+    def obstacle_items(self) -> list[tuple[object, int | None, str]]:
+        """(item, layer index or None for both, kind) of every copper item."""
+        pcbnew = self.pcbnew
+        out: list[tuple[object, int | None, str]] = []
+        for t in self.b.GetTracks():
+            if t.Type() == pcbnew.PCB_VIA_T:
+                out.append((t, None, "via"))
+            elif t.GetLayer() in self.layers:
+                out.append((t, self.layers.index(t.GetLayer()), "track"))
+        for f in self.b.GetFootprints():
+            for p in f.Pads():
+                through = p.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH)
+                for L, layer in enumerate(self.layers):
+                    if through or p.IsOnLayer(layer):
+                        out.append((p, L, "pad"))
+        return out
+
+    def draw_item(self, mask_by_layer: list[np.ndarray], it: object, L: int | None, kind: str, grow: float) -> None:
+        tm = self.pcbnew.ToMM
+        bb = it.GetBoundingBox()
+        if tm(bb.GetRight()) + grow < self.x0 or tm(bb.GetLeft()) - grow > self.xs[-1] or \
+                tm(bb.GetBottom()) + grow < self.y0 or tm(bb.GetTop()) - grow > self.ys[-1]:
+            return
+        if kind == "via":
+            c = it.GetPosition()
+            for m in mask_by_layer:
+                self.capsule(m, tm(c.x), tm(c.y), tm(c.x), tm(c.y), tm(it.GetWidth(self.layers[0])) / 2 + grow)
+        elif kind == "track":
+            self.capsule(mask_by_layer[L], tm(it.GetStart().x), tm(it.GetStart().y), tm(it.GetEnd().x),
+                         tm(it.GetEnd().y), tm(it.GetWidth()) / 2 + grow)
+        else:
+            self.pad_mask(mask_by_layer[L], it, self.layers[L], grow)
+
+    # ---------------------------------------------------------------- step 3: PathFinder
+    def run(self) -> list[str]:
+        pcbnew, tm = self.pcbnew, self.pcbnew.ToMM
+        s = self.s
+        via_d, via_drill = s.via_diameter_mm, s.via_drill_mm
+        zone_nets: set[int] = set()
+        for f in self.b.GetFootprints():
+            for p in f.Pads():
+                c = p.GetPosition()
+                if p.GetNetCode() > 0 and p.GetNetname() not in s.fixed_nets and self.in_zone(tm(c.x), tm(c.y)):
+                    zone_nets.add(p.GetNetCode())
+        for t in self.b.GetTracks():
+            if t.GetNetCode() > 0 and not t.IsLocked() and t.GetNetname() not in s.fixed_nets:
+                a, z = t.GetStart(), t.GetEnd()
+                if self.in_zone(tm(a.x), tm(a.y)) or self.in_zone(tm(z.x), tm(z.y)):
+                    zone_nets.add(t.GetNetCode())
+        self.log.append(f"pathfinder: window nets {len(zone_nets)}, items ripped {self.rip(zone_nets)}")
+        conns = self.connections()
+        planes = self.plane_zones()
+        joined_of: dict[int, dict[str, object]] = {}
+        tasks: list[list[object]] = []
+        plane_items: dict[str, object] = {}
+        for u in conns:
+            if len(u["items"]) != 2:
+                continue
+            its = [self.item(i["uuid"]) for i in u["items"]]
+            real = [it for it in its if it is not None]
+            if not real or real[0].GetNetCode() <= 0 or real[0].GetNetname() in s.fixed_nets:
+                continue
+            nc0 = real[0].GetNetCode()
+            if nc0 in planes:
+                if nc0 not in joined_of:
+                    joined_of[nc0] = self.plane_joined(nc0, planes[nc0])
+                for it in real:
+                    if self.reachable(it) and it.m_Uuid.AsString() not in joined_of[nc0]:
+                        plane_items[it.m_Uuid.AsString()] = it
+                continue
+            if len(real) != 2 or not any(self.reachable(it) for it in real):
+                continue
+            tasks.append(real)
+        n_pair = len(tasks)
+        tasks += [[it] for it in plane_items.values()]
+        self.log.append(f"pathfinder: connections to route {n_pair} + {len(plane_items)} plane drops "
+                        f"(of {len(conns)} unconnected on the board)")
+        if not tasks:
+            pcbnew.SaveBoard(self.path, self.b)
+            return self.log
+        items = self.obstacle_items()
+        net_of_task: list[int] = []
+        task_w: list[tuple[float, float]] = []
+        for its in tasks:
+            name = str(its[0].GetNetname())
+            net_of_task.append(its[0].GetNetCode())
+            task_w.append((self.width(name), self.clr(name)))
+        task_nets = set(net_of_task)
+        N = self.nx * self.ny
+        smd = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
+        for it, L, kind in items:
+            if kind == "pad" and it.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
+                self.draw_item(smd, it, L, kind, via_d / 2 + 0.05)
+        no_via_in_pad = (smd[0] | smd[1]).ravel()
+        free_by_net: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        for (w, c) in sorted(set(task_w)):
+            base_tr = self.hard_masks(w / 2)
+            base_vi = self.hard_masks(via_d / 2)
+            cnt_tr = np.zeros((2, N), dtype=np.int16)
+            cnt_vi = np.zeros(N, dtype=np.int16)
+            own_tr: dict[int, np.ndarray] = {}
+            own_vi: dict[int, np.ndarray] = {}
+            for nc in task_nets:
+                own_tr[nc] = np.zeros((2, N), dtype=bool)
+                own_vi[nc] = np.zeros(N, dtype=bool)
+            for it, L, kind in items:
+                g = max(c, self.clr(it.GetNetname())) + s.delta_hard_mm
+                nc = it.GetNetCode()
+                if nc in task_nets:
+                    tr = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
+                    vi = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
+                    self.draw_item(tr, it, L, kind, g + w / 2)
+                    self.draw_item(vi, it, L, kind, g + via_d / 2)
+                    for Lx in range(2):
+                        own_tr[nc][Lx] |= tr[Lx].ravel()
+                    own_vi[nc] |= vi[0].ravel() | vi[1].ravel()
+                else:
+                    self.draw_item(base_tr, it, L, kind, g + w / 2)
+                    self.draw_item(base_vi, it, L, kind, g + via_d / 2)
+            for nc in task_nets:
+                cnt_tr += own_tr[nc]
+                cnt_vi += own_vi[nc]
+            for z in self.b.Zones():
+                if z.GetIsRuleArea():
+                    for L, layer in enumerate(self.layers):
+                        if z.IsOnLayer(layer):
+                            if z.GetDoNotAllowTracks():
+                                self.poly(base_tr[L], z.Outline())
+                            if z.GetDoNotAllowVias():
+                                self.poly(base_vi[L], z.Outline())
+            base_v = (base_vi[0] | base_vi[1]).ravel()
+            for nc in task_nets:
+                if task_w[net_of_task.index(nc)] != (w, c):
+                    continue
+                passable = np.zeros((2, N), dtype=bool)
+                for L in range(2):
+                    passable[L] = ~(base_tr[L].ravel() | ((cnt_tr[L] - own_tr[nc][L]) > 0))
+                via_block = base_v | ((cnt_vi - own_vi[nc]) > 0) | no_via_in_pad
+                free_by_net[nc] = (passable, via_block)
+        for nc in task_nets:
+            ring = np.zeros((self.ny, self.nx), dtype=bool)
+            centre = np.zeros((self.ny, self.nx), dtype=bool)
+            for it, L, kind in items:
+                if it.GetNetCode() != nc or L == 1:
+                    continue
+                if kind == "via":
+                    drill = tm(it.GetDrillValue())
+                elif kind == "pad" and it.GetAttribute() == pcbnew.PAD_ATTRIB_PTH:
+                    drill = tm(min(it.GetDrillSize().x, it.GetDrillSize().y))
+                else:
+                    continue
+                cx, cy = tm(it.GetPosition().x), tm(it.GetPosition().y)
+                self.capsule(ring, cx, cy, cx, cy, drill / 2 + s.hole_gap_mm + via_drill / 2)
+                if kind == "via":
+                    self.capsule(centre, cx, cy, cx, cy, 0.06)
+            if ring.any():
+                passable, via_block = free_by_net[nc]
+                free_by_net[nc] = (passable, via_block | (ring & ~centre).ravel())
+        hole_disk = disk((via_drill + s.hole_gap_mm) / s.step_mm)
+        srcs = [self.terminal(its[0], task_w[k][0], free_by_net[net_of_task[k]][0]) for k, its in enumerate(tasks)]
+        dsts = [self.terminal(its[1], task_w[k][0], free_by_net[net_of_task[k]][0]) if len(its) == 2 else None
+                for k, its in enumerate(tasks)]
+        empty = [k for k in range(len(tasks)) if not srcs[k] or dsts[k] == {}]
+        if empty:
+            self.log.append(f"pathfinder: connections without a terminal cell in the area (skipped): {len(empty)}")
+            keep = [k for k in range(len(tasks)) if k not in empty]
+            tasks = [tasks[k] for k in keep]
+            srcs = [srcs[k] for k in keep]
+            dsts = [dsts[k] for k in keep]
+            net_of_task = [net_of_task[k] for k in keep]
+            task_w = [task_w[k] for k in keep]
+            task_nets = set(net_of_task)
+        goal_of: dict[int, tuple[np.ndarray, np.ndarray, list[np.ndarray]]] = {}
+        for nc in {net_of_task[k] for k in range(len(tasks)) if dsts[k] is None}:
+            g = self.plane_goal(planes[nc])
+            cu_m = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
+            joined = joined_of.get(nc) or self.plane_joined(nc, planes[nc])
+            for it, L, kind in items:
+                if it.GetNetCode() == nc and it.m_Uuid.AsString() in joined and self.reachable(it):
+                    self.draw_item(cu_m, it, L, kind, 0.0)
+            cu = [cu_m[0].ravel(), cu_m[1].ravel()]
+            hd = ndimage.distance_transform_edt(~(g | cu[0] | cu[1]).reshape(self.ny, self.nx)).ravel()
+            goal_of[nc] = (g, hd, cu)
+        order = sorted(range(len(tasks)), key=lambda k: 0 if dsts[k] is None else self.span(srcs[k], dsts[k]))
+        widths = sorted({w for w, _ in task_w})
+        net_w = {nc: task_w[net_of_task.index(nc)][0] for nc in task_nets}
+        center = {nc: np.zeros((2, N), dtype=bool) for nc in task_nets}
+        vias = {nc: np.zeros(N, dtype=bool) for nc in task_nets}
+        cnt_c = {w: np.zeros((2, N), dtype=np.int16) for w in widths}
+        cnt_v = np.zeros(N, dtype=np.int16)
+        hist = np.zeros((2, N), dtype=np.float64)
+        paths: list[list[tuple[int, int]] | None] = [None] * len(tasks)
+        pfac = s.pf0
+        to_route = list(order)
+        for it_no in range(s.iterations):
+            for k in to_route:
+                nc = net_of_task[k]
+                wn = net_w[nc]
+                cnt_c[wn] -= center[nc]
+                cnt_v -= vias[nc]
+                paths[k] = None
+                center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
+                cnt_c[wn] += center[nc]
+                cnt_v += vias[nc]
+                w, c = task_w[k]
+                others = {wo: (cnt_c[wo] - (center[nc] if wo == wn else 0)) for wo in widths}
+                conf_t, conf_v = self.conflicts(others, cnt_v - vias[nc], w, c)
+                passable, vi_block = free_by_net[nc]
+                if vias[nc].any():
+                    near_own = ndimage.binary_dilation(vias[nc].reshape(self.ny, self.nx), structure=hole_disk)
+                    vi_block = vi_block | (near_own.ravel() & ~vias[nc])
+                plane = goal_of.get(nc) if dsts[k] is None else None
+                for box in (60, 150, None):
+                    paths[k] = self.astar(srcs[k], dsts[k], conf_t, conf_v, hist, pfac, passable, vi_block, box, plane)
+                    if paths[k] is not None:
+                        break
+                cnt_c[wn] -= center[nc]
+                cnt_v -= vias[nc]
+                center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
+                cnt_c[wn] += center[nc]
+                cnt_v += vias[nc]
+            bad: set[int] = set()
+            n_conf = 0
+            hot = np.zeros(N, dtype=bool)
+            for nc in task_nets:
+                wn = net_w[nc]
+                w, c = task_w[net_of_task.index(nc)]
+                others = {wo: (cnt_c[wo] - (center[nc] if wo == wn else 0)) for wo in widths}
+                conf_t, conf_v = self.conflicts(others, cnt_v - vias[nc], w, c)
+                hit_t = conf_t & center[nc]
+                hit_v = conf_v & vias[nc]
+                n = int(hit_t.sum() + hit_v.sum())
+                if n:
+                    bad.add(nc)
+                    n_conf += n
+                    hist += s.hf * hit_t
+                    hist += s.hf * hit_v[None, :]
+                    hot |= hit_t[0] | hit_t[1] | hit_v
+            unrouted = [k for k in range(len(tasks)) if paths[k] is None]
+            self.log.append(f"pathfinder: iteration {it_no}: conflicting cells {n_conf} in {len(bad)} nets, "
+                            f"unrouted {len(unrouted)}, pfac {pfac:.2f}")
+            if it_no == 0:
+                for k in unrouted:
+                    self.log.append("pathfinder: no path: " + " -> ".join(self.describe(it) for it in tasks[k]))
+            if not bad and not unrouted:
+                break
+            pfac = min(s.pf_max, pfac * s.pf_grow)
+            near: set[int] = set()
+            if hot.any():
+                hot2 = ndimage.binary_dilation(hot.reshape(self.ny, self.nx),
+                                               structure=disk(s.neigh_mm / s.step_mm)).ravel()
+                near = {nc for nc in task_nets if bool(((center[nc][0] | center[nc][1]) & hot2).any())}
+            to_route = [k for k in order if net_of_task[k] in bad or net_of_task[k] in near or paths[k] is None]
+            random.Random(s.seed * 1000 + it_no).shuffle(to_route)
+        for k in range(len(tasks)):
+            if paths[k] is None:
+                self.log.append("pathfinder: still unrouted: " + " -> ".join(self.describe(it) for it in tasks[k]))
+        self.write(tasks, paths, task_w)
+        return self.log
+
+    def occupation(self, nc: int, paths: list[list[tuple[int, int]] | None],
+                   net_of_task: list[int]) -> tuple[np.ndarray, np.ndarray]:
+        cen = np.zeros((2, self.nx * self.ny), dtype=bool)
+        via = np.zeros(self.nx * self.ny, dtype=bool)
+        for k, p in enumerate(paths):
+            if p is None or net_of_task[k] != nc:
+                continue
+            for i, (c, L) in enumerate(p):
+                if L == 2:
+                    via[c] = True
+                    cen[0][c] = True
+                    cen[1][c] = True
+                    continue
+                cen[L][c] = True
+                if i > 0 and p[i - 1][1] != L:
+                    via[c] = True
+                    cen[0][c] = True
+                    cen[1][c] = True
+        return cen, via
+
+    def conflicts(self, others: dict[float, np.ndarray], ov: np.ndarray, w: float,
+                  c: float) -> tuple[np.ndarray, np.ndarray]:
+        """Cells where a track (per layer) or a via of this net would be too close to another net's copper."""
+        sh = (self.ny, self.nx)
+        N = self.nx * self.ny
+        st, delta, via_d = self.s.step_mm, self.s.delta_mm, self.s.via_diameter_mm
+        conf_t = np.zeros((2, N), dtype=bool)
+        conf_v = np.zeros(N, dtype=bool)
+        for wo, oc in others.items():
+            for L in range(2):
+                occ = (oc[L] > 0)
+                if not occ.any():
+                    continue
+                d = ndimage.distance_transform_edt(~occ.reshape(sh)).ravel() * st
+                conf_t[L] |= d < w / 2 + wo / 2 + c + delta
+                conf_v |= d < via_d / 2 + wo / 2 + c + delta
+        if (ov > 0).any():
+            d_v = ndimage.distance_transform_edt(~(ov > 0).reshape(sh)).ravel() * st
+            conf_t |= (d_v < w / 2 + via_d / 2 + c + delta)[None, :]
+            conf_v |= d_v < via_d + c + delta
+        return conf_t, conf_v
+
+    def span(self, s: dict[int, np.ndarray], d: dict[int, np.ndarray]) -> float:
+        a = next(iter(s.values()))[0] if s else 0
+        z = next(iter(d.values()))[0] if d else 0
+        return abs(a % self.nx - z % self.nx) + abs(a // self.nx - z // self.nx)
+
+    def astar(self, src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, conf_t: np.ndarray,
+              conf_v: np.ndarray, hist: np.ndarray, pfac: float, passable0: np.ndarray, via_block: np.ndarray,
+              box: int | None = None,
+              plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None = None) -> list[tuple[int, int]] | None:
+        """A* over (cell, layer, direction) inside a window around the terminals (box cells of margin, None: the
+        whole grid). dst None: the goal is a via into the plane or own copper already joined to it."""
+        nx, ny = self.nx, self.ny
+        bend, via_cost0 = self.s.bend, self.s.via_cost
+        if dst is None and box is not None:
+            box = 20 if box == 60 else 50
+        allc = [int(c) for cells in list(src.values()) + list((dst or {}).values()) for c in cells]
+        if box is None:
+            bx0, by0, bx1, by1 = 0, 0, nx - 1, ny - 1
+        else:
+            cx = [c % nx for c in allc]
+            cy = [c // nx for c in allc]
+            bx0, by0 = max(0, min(cx) - box), max(0, min(cy) - box)
+            bx1, by1 = min(nx - 1, max(cx) + box), min(ny - 1, max(cy) + box)
+        lw, lh = bx1 - bx0 + 1, by1 - by0 + 1
+        win = (slice(by0, by1 + 1), slice(bx0, bx1 + 1))
+
+        def crop(a: np.ndarray) -> np.ndarray:
+            return a.reshape(ny, nx)[win].ravel()
+
+        def local(c: int) -> int:
+            return (c // nx - by0) * lw + (c % nx - bx0)
+
+        passable_np = [crop(passable0[L]).copy() for L in range(2)]
+        h0, h1 = crop(hist[0]), crop(hist[1])
+        cost = [((1.0 + (h0, h1)[L]) * (1.0 + pfac * crop(conf_t[L]))).tolist() for L in range(2)]
+        via_ok = (~crop(via_block)).tolist()
+        via_cost = (via_cost0 * (1.0 + pfac * crop(conf_v)) * (1.0 + 0.5 * (h0 + h1))).tolist()
+        goal_np = [np.zeros(lw * lh, dtype=bool), np.zeros(lw * lh, dtype=bool)]
+        for L, cells in (dst or {}).items():
+            lc = [local(int(c)) for c in cells]
+            goal_np[L][lc] = True
+            passable_np[L][lc] = True
+        if dst is None:
+            pg, hd_all, cu = plane
+            for L in range(2):
+                goal_np[L] |= crop(cu[L])
+                passable_np[L] |= goal_np[L]
+            pgoal = pg.reshape(ny, nx)[win].ravel().tolist()
+            hd = crop(hd_all).tolist()
+
+            def h(c: int) -> float:
+                return hd[c]
+        else:
+            pgoal = None
+            gx = np.array([c % nx - bx0 for cells in dst.values() for c in cells])
+            gy = np.array([c // nx - by0 for cells in dst.values() for c in cells])
+            tx, ty = float(gx.mean()), float(gy.mean())
+
+            def h(c: int) -> float:
+                return math.hypot(c % lw - tx, c // lw - ty)
+        for L, cells in src.items():
+            passable_np[L][[local(int(c)) for c in cells]] = True
+        passable = [passable_np[0].tolist(), passable_np[1].tolist()]
+        goal = [goal_np[0].tolist(), goal_np[1].tolist()]
+        best: dict[tuple[int, int, int], float] = {}
+        came: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+        heap: list[tuple[float, float, int, int, int]] = []
+        for L, cells in src.items():
+            for c in cells:
+                c = local(int(c))
+                best[(c, L, -1)] = 0.0
+                heapq.heappush(heap, (h(c), 0.0, c, L, -1))
+        end = None
+        while heap:
+            f, g, c, L, d = heapq.heappop(heap)
+            if g > best.get((c, L, d), 1e18):
+                continue
+            if L == 2 or goal[L][c]:
+                end = (c, L, d)
+                break
+            if pgoal is not None and pgoal[c] and via_ok[c]:
+                ng = g + via_cost[c]
+                key = (c, 2, -1)
+                if ng < best.get(key, 1e18):
+                    best[key] = ng
+                    came[key] = (c, L, d)
+                    heapq.heappush(heap, (ng, ng, c, 2, -1))
+            i, j = c % lw, c // lw
+            pl = passable[L]
+            cl = cost[L]
+            for nd, (di, dj) in enumerate(DIRS):
+                ni, nj = i + di, j + dj
+                if ni < 0 or nj < 0 or ni >= lw or nj >= lh:
+                    continue
+                n2 = nj * lw + ni
+                if not pl[n2]:
+                    continue
+                if d >= 0 and nd != d:
+                    t = min((nd - d) % 8, (d - nd) % 8)
+                    if t > 2:
+                        continue
+                    turn = bend * t
+                else:
+                    turn = 0.0
+                ng = g + (1.4142 if di and dj else 1.0) * cl[n2] + turn
+                key = (n2, L, nd)
+                if ng < best.get(key, 1e18):
+                    best[key] = ng
+                    came[key] = (c, L, d)
+                    heapq.heappush(heap, (ng + h(n2), ng, n2, L, nd))
+            if via_ok[c] and passable[1 - L][c]:
+                ng = g + via_cost[c]
+                key = (c, 1 - L, -1)
+                if ng < best.get(key, 1e18):
+                    best[key] = ng
+                    came[key] = (c, L, d)
+                    heapq.heappush(heap, (ng + h(c), ng, c, 1 - L, -1))
+        if end is None:
+            return None
+        out = [end]
+        while out[-1] in came:
+            out.append(came[out[-1]])
+        out.reverse()
+        return [((c // lw + by0) * nx + c % lw + bx0, L) for (c, L, d) in out]
+
+    # ---------------------------------------------------------------- step 4: copper
+    def add_via(self, net: object, x: float, y: float, placed: list[tuple[int, float, float]]) -> None:
+        pcbnew, fm = self.pcbnew, self.pcbnew.FromMM
+        nc = net.GetNetCode()
+        if any(n == nc and math.hypot(px - x, py - y) <= 0.25 for n, px, py in placed):
+            return
+        v = pcbnew.PCB_VIA(self.b)
+        v.SetPosition(pcbnew.VECTOR2I(fm(x), fm(y)))
+        v.SetWidth(fm(self.s.via_diameter_mm))
+        v.SetDrill(fm(self.s.via_drill_mm))
+        v.SetNet(net)
+        self.b.Add(v)
+        placed.append((nc, x, y))
+
+    def write(self, tasks: list[list[object]], paths: list[list[tuple[int, int]] | None],
+              task_w: list[tuple[float, float]]) -> None:
+        pcbnew, tm, fm = self.pcbnew, self.pcbnew.ToMM, self.pcbnew.FromMM
+        nx, st = self.nx, self.s.step_mm
+        done = 0
+        placed = [(t.GetNetCode(), tm(t.GetPosition().x), tm(t.GetPosition().y)) for t in self.b.GetTracks()
+                  if t.Type() == pcbnew.PCB_VIA_T]
+        for k, p in enumerate(paths):
+            if p is None:
+                continue
+            net = tasks[k][0].GetNet()
+            w = task_w[k][0]
+            runs: list[tuple[int, list[Point]]] = []
+            drop = None
+            for (c, L) in p:
+                pt = (round(self.x0 + (c % nx) * st, 4), round(self.y0 + (c // nx) * st, 4))
+                if L == 2:
+                    drop = pt
+                    continue
+                if runs and runs[-1][0] == L:
+                    if runs[-1][1][-1] != pt:
+                        runs[-1][1].append(pt)
+                else:
+                    runs.append((L, [pt]))
+            for ri, (L, pts) in enumerate(runs):
+                simple = [pts[0]]
+                for q in range(1, len(pts) - 1):
+                    ax, ay = simple[-1]
+                    bx, by = pts[q]
+                    cx, cy = pts[q + 1]
+                    if abs((bx - ax) * (cy - by) - (by - ay) * (cx - bx)) > 1e-9:
+                        simple.append(pts[q])
+                simple.append(pts[-1])
+                for (ax, ay), (bx, by) in zip(simple, simple[1:]):
+                    if math.hypot(bx - ax, by - ay) < 1e-4:
+                        continue
+                    t = pcbnew.PCB_TRACK(self.b)
+                    t.SetStart(pcbnew.VECTOR2I(fm(ax), fm(ay)))
+                    t.SetEnd(pcbnew.VECTOR2I(fm(bx), fm(by)))
+                    t.SetWidth(fm(w))
+                    t.SetLayer(self.layers[L])
+                    t.SetNet(net)
+                    self.b.Add(t)
+                if ri < len(runs) - 1:
+                    self.add_via(net, simple[-1][0], simple[-1][1], placed)
+            if drop is not None:
+                self.add_via(net, drop[0], drop[1], placed)
+            done += 1
+        pcbnew.SaveBoard(self.path, self.b)
+        self.log.append(f"pathfinder: connections written {done} of {len(tasks)}")
+
+
+def _route_in_kicad(path: str, zone: tuple[float, float, float, float], settings: PathfinderSettings) -> list[str]:
+    return _Router(path, zone, settings).run()
+
+
+class PathfinderEngine:
+    name: str = "pathfinder"
+
+    def route(self, job: RouteJob) -> EngineResult:
+        start = time.monotonic()
+        if time.monotonic() >= job.deadline:
+            return EngineResult(ChangeSet(), 0.0, (), ("pathfinder not run: no time left in the budget",))
+        window = job.window or job.model.outline
+        work = os.path.join(job.work_dir, "pathfinder")
+        os.makedirs(work, exist_ok=True)
+        n = len([f for f in os.listdir(work) if f.endswith(".kicad_pcb")])
+        copy = os.path.join(work, f"window{n}.kicad_pcb")
+        copy_board(job.board_path, copy)
+        settings = settings_from(job.model, job.config, job.seed)
+        timeout = max(60.0, job.deadline - time.monotonic())
+        log = run_in_kicad(_route_in_kicad, copy, (window.x0, window.y0, window.x1, window.y1), settings,
+                           timeout_s=timeout)
+        log_path = os.path.join(work, f"window{n}.log")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(log) + "\n")
+        changes, missing = diff_models(job.model, read_board(copy))
+        notes = tuple(line for line in log if "still unrouted" in line or "connections written" in line)
+        if missing:
+            notes += (f"pathfinder: {missing} locked item(s) not found in the routed copy (kept from the input)",)
+        return EngineResult(changes, time.monotonic() - start, (log_path,), notes)
