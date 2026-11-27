@@ -166,3 +166,34 @@ def latest_report(board: str) -> str:
     runs = board[:-len(".kicad_pcb")] + ".pnr-runs"
     newest = sorted(os.listdir(runs))[-1]
     return os.path.join(runs, newest, "report.json")
+
+
+def _add_zones_in_kicad(path: str) -> None:
+    import pcbnew
+
+    b = pcbnew.LoadBoard(path)
+    gnd = b.FindNet("GND")
+    for i, (layer, rule) in enumerate(((pcbnew.F_Cu, False), (pcbnew.F_Cu, True), (pcbnew.B_Cu, True))):
+        z = pcbnew.ZONE(b)
+        z.SetLayer(layer)
+        if rule:
+            z.SetIsRuleArea(True)
+            z.SetDoNotAllowCopperPour(True)
+            z.SetDoNotAllowTracks(False)
+            z.SetDoNotAllowVias(False)
+        else:
+            z.SetNet(gnd)
+        o = z.Outline()
+        o.NewOutline()
+        x0 = 112.0 + 4.0 * i
+        for x, y in ((x0, 126.0), (x0 + 3.0, 126.0), (x0 + 3.0, 129.0), (x0, 129.0)):
+            o.Append(pcbnew.FromMM(x), pcbnew.FromMM(y))
+        b.Add(z)
+    pcbnew.SaveBoard(path, b)
+
+
+def add_extra_zones(path: str) -> None:
+    """Adds a GND pour on F.Cu and two pour-only rule areas to a board, in place."""
+    from kicad_pnr.kicad.worker import run_in_kicad
+
+    run_in_kicad(_add_zones_in_kicad, path)

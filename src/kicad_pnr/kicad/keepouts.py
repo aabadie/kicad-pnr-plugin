@@ -85,7 +85,7 @@ def _remove_in_kicad(path: str) -> int:
     board = pcbnew.LoadBoard(path)
     doomed = [z for z in board.Zones() if z.GetIsRuleArea() and z.GetZoneName() == KEEPOUT_NAME]
     for z in doomed:
-        board.Remove(z)
+        board.Delete(z)
     pcbnew.SaveBoard(path, board)
     return len(doomed)
 

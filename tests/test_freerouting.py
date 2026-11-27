@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from conftest import requires_freerouting
+from helpers import add_extra_zones
 from kicad_pnr.config import load_config
 from kicad_pnr.engines.freerouting import FreeroutingEngine, freerouting_command, jar_version, prepare_dsn
 from kicad_pnr.kicad.apply import apply_changes
@@ -57,3 +58,10 @@ def test_tiny_routes_completely(tiny_job, tmp_path):
     fill_zones(out)
     r = run_drc(out, str(tmp_path / "drc.json"))
     assert r.errors == () and r.unconnected == ()
+
+
+def test_prepare_dsn_survives_removing_several_zones(tiny_board, tmp_path):
+    add_extra_zones(tiny_board)
+    notes = prepare_dsn(tiny_board, str(tmp_path / "z.dsn"), read_board(tiny_board), load_config(tiny_board))
+    assert any("2 outer pour(s) and 2 pour-only rule area(s) left out" in n and "2 isolation keep-out(s)" in n
+               for n in notes)

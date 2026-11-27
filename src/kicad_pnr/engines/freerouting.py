@@ -54,14 +54,16 @@ def _prepare_in_kicad(path: str, dsn_path: str, keep_unlocked: bool, iso_nets: f
     import pcbnew
 
     board = pcbnew.LoadBoard(path)
+    # Delete, not Remove: a zone taken off with Remove is freed by its Python wrapper while pcbnew still refers to it,
+    # which corrupts the SWIG objects returned afterwards (seen on the F7: GetEnabledLayers lost its type)
     pours = rule_areas = 0
     for zone in list(board.Zones()):
         if zone.GetIsRuleArea():
             if not zone.GetDoNotAllowTracks() and not zone.GetDoNotAllowVias():
-                board.Remove(zone)
+                board.Delete(zone)
                 rule_areas += 1
         elif zone.GetLayer() in (pcbnew.F_Cu, pcbnew.B_Cu):
-            board.Remove(zone)
+            board.Delete(zone)
             pours += 1
     locked = 0
     if keep_unlocked:
