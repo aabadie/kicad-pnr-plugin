@@ -150,3 +150,19 @@ def vcc_tap_at(board: str, tmp_path: object, width: float) -> str:
     tracks = [NewTrack("VCC", "F.Cu", ux, uy, mid[0], mid[1], width),
               NewTrack("VCC", "F.Cu", mid[0], mid[1], cx, cy, width)]
     return with_changes(board, tmp_path, tracks=tracks, name="tap")
+
+
+def sha256_of(path: str) -> str:
+    import hashlib
+
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def latest_report(board: str) -> str:
+    """report.json of the newest run folder of a board."""
+    import os
+
+    runs = board[:-len(".kicad_pcb")] + ".pnr-runs"
+    newest = sorted(os.listdir(runs))[-1]
+    return os.path.join(runs, newest, "report.json")
