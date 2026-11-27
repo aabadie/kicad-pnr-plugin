@@ -26,3 +26,38 @@ def make_model(tracks: list[TrackInfo] | tuple[TrackInfo, ...] = (), vias: tuple
     return BoardModel("model", Box(0.0, 0.0, 100.0, 100.0), ("F.Cu", "B.Cu"), 0.1, tuple(footprints), tuple(pads),
                       tuple(tracks), tuple(vias), tuple(zones), MappingProxyType(net_classes),
                       MappingProxyType(net_class_of), True)
+
+
+def check_board(board: str, tmp_path: object) -> "CheckReport":
+    """Fills the board, runs the DRC, reads model and configuration, then runs the check stage."""
+    import os
+
+    from kicad_pnr.config import load_config
+    from kicad_pnr.kicad.drc import run_drc
+    from kicad_pnr.kicad.fill import fill_zones
+    from kicad_pnr.kicad.read import read_board
+    from kicad_pnr.stages.check import check
+
+    fill_zones(board)
+    drc = run_drc(board, os.path.join(str(tmp_path), "check-drc.json"))
+    return check(read_board(board), load_config(board), drc)
+
+
+def _unlock_in_kicad(path: str, net: str) -> int:
+    import pcbnew
+
+    b = pcbnew.LoadBoard(path)
+    n = 0
+    for t in b.GetTracks():
+        if t.GetNetname() == net:
+            t.SetLocked(False)
+            n += 1
+    pcbnew.SaveBoard(path, b)
+    return n
+
+
+def unlock_net(path: str, net: str) -> int:
+    """Unlocks the tracks and vias of one net, in place. Returns how many items were unlocked."""
+    from kicad_pnr.kicad.worker import run_in_kicad
+
+    return run_in_kicad(_unlock_in_kicad, path, net)
