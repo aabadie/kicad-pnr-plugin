@@ -1,0 +1,4 @@
+(version 1)
+(rule "isolation"
+  (condition "A.hasNetclass('ISO') && !B.hasNetclass('ISO')")
+  (constraint clearance (min 1.0mm)))

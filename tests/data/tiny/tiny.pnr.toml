@@ -1,0 +1,11 @@
+[run]
+attempts = 1
+time_budget_min = 10
+
+[critical.complete]
+netclasses = ["ISO"]
+isolation_mm = 1.0
+isolation_exempt_footprints = ["J2", "R3"]
+
+[critical.backbone]
+netclasses = ["POWER"]

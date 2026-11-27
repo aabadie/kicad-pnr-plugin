@@ -1,0 +1,32 @@
+"""Shared fixtures: copies of the test boards in tmp_path, and the Freerouting availability marker."""
+import os
+import shutil
+
+import pytest
+
+DATA: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+JAR_2_6: str = os.path.expanduser("~/.local/share/kicad-pnr/freerouting-2.6.0.jar")
+JAVA_25: str = "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
+
+requires_freerouting = pytest.mark.skipif(not (os.path.exists(JAR_2_6) and os.path.exists(JAVA_25)),
+                                          reason="needs Java 25 and the Freerouting 2.6.0 jar")
+
+
+def copy_set(folder: str, name: str, dst_dir: str) -> str:
+    """Copies <name>.kicad_pcb, .kicad_pro, .kicad_dru and .pnr.toml from tests/data/<folder> into dst_dir and returns
+    the path of the board copy."""
+    for ext in (".kicad_pcb", ".kicad_pro", ".kicad_dru", ".pnr.toml"):
+        src = os.path.join(DATA, folder, name + ext)
+        if os.path.exists(src):
+            shutil.copy(src, os.path.join(dst_dir, name + ext))
+    return os.path.join(dst_dir, name + ".kicad_pcb")
+
+
+@pytest.fixture
+def tiny_board(tmp_path) -> str:
+    return copy_set("tiny", "tiny", str(tmp_path))
+
+
+@pytest.fixture
+def f7_board(tmp_path) -> str:
+    return copy_set("f7_run8", "f7", str(tmp_path))
