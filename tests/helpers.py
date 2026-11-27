@@ -93,3 +93,60 @@ def half_routed(job: object, tmp_path: object) -> str:
     out = os.path.join(str(tmp_path), "half.kicad_pcb")
     apply_changes(job.board_path, out, res.changes)
     return out
+
+
+def with_changes(board: str, tmp_path: object, tracks: list | tuple = (), vias: list | tuple = (),
+                 name: str = "changed") -> str:
+    """A copy of board in tmp_path with the given NewTrack and NewVia items added."""
+    import os
+
+    from kicad_pnr.kicad.apply import apply_changes
+    from kicad_pnr.model import ChangeSet
+
+    out = os.path.join(str(tmp_path), name + ".kicad_pcb")
+    apply_changes(board, out, ChangeSet(tracks=frozenset(tracks), vias=frozenset(vias)))
+    return out
+
+
+def _pad(board: str, ref: str, number: str) -> tuple[float, float]:
+    from kicad_pnr.kicad.read import read_board
+
+    p = next(p for p in read_board(board).pads if p.ref == ref and p.number == number)
+    return p.x, p.y
+
+
+def stub_and_tee(board: str, tmp_path: object) -> str:
+    """SIG2 routed from J1.3 to U1.2 on F.Cu, plus a dead-end stub that leaves the middle of its first segment (a T)."""
+    from kicad_pnr.model import NewTrack
+
+    jx, jy = _pad(board, "J1", "3")
+    ux, uy = _pad(board, "U1", "2")
+    corner = 120.0
+    pts = [(jx, jy), (corner, jy), (corner + (uy - jy), uy), (ux, uy)]
+    tracks = [NewTrack("SIG2", "F.Cu", a[0], a[1], b[0], b[1], 0.2) for a, b in zip(pts, pts[1:])]
+    tracks.append(NewTrack("SIG2", "F.Cu", 110.0, jy, 110.0, jy + 2.9, 0.2))
+    return with_changes(board, tmp_path, tracks=tracks, name="stub")
+
+
+def sig2_still_connected(board: str, tmp_path: object) -> bool:
+    import os
+
+    from kicad_pnr.kicad.drc import nets_of_unconnected, run_drc
+    from kicad_pnr.kicad.fill import fill_zones
+    from kicad_pnr.kicad.read import read_board
+
+    fill_zones(board)
+    drc = run_drc(board, os.path.join(str(tmp_path), "sig2-drc.json"))
+    return "SIG2" not in nets_of_unconnected(drc, read_board(board))
+
+
+def vcc_tap_at(board: str, tmp_path: object, width: float) -> str:
+    """An unlocked VCC track of the given width from U1 pin 8 up to C1 pin 1 (vertical, then diagonal)."""
+    from kicad_pnr.model import NewTrack
+
+    ux, uy = _pad(board, "U1", "8")
+    cx, cy = _pad(board, "C1", "1")
+    mid = (ux, cy + (cx - ux))
+    tracks = [NewTrack("VCC", "F.Cu", ux, uy, mid[0], mid[1], width),
+              NewTrack("VCC", "F.Cu", mid[0], mid[1], cx, cy, width)]
+    return with_changes(board, tmp_path, tracks=tracks, name="tap")
