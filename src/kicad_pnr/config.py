@@ -1,0 +1,204 @@
+"""Board configuration file <board>.pnr.toml, read next to the board (design 6.3).
+
+Every key is optional and checked: an unknown key or a wrong type is a ConfigError named after its dotted key, for
+example "routing.grid". Lists become tuples and tables become read-only mappings, so a PnrConfig never changes once
+loaded.
+"""
+import math
+import os
+import tomllib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
+
+
+class ConfigError(ValueError):
+    """A key, a type or a value of the board configuration file is wrong."""
+
+
+@dataclass(frozen=True)
+class RunSettings:
+    engines: tuple[str, ...] = ("freerouting", "pathfinder")
+    seed: int = 1
+    attempts: int = 3
+    time_budget_min: float = 60.0
+
+
+@dataclass(frozen=True)
+class RoutingSettings:
+    grid_mm: float = 0.1
+    via_diameter_mm: float | None = None
+    via_drill_mm: float | None = None
+    autoroute_width: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+    widen: bool = True
+    keep_unlocked_copper: bool = False
+    freerouting_jar: str = "~/.local/share/kicad-pnr/freerouting-2.6.0.jar"
+    java: str = "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
+    freerouting_passes: int = 100
+    pathfinder_iterations: int = 60
+
+
+@dataclass(frozen=True)
+class CriticalSettings:
+    complete_netclasses: tuple[str, ...] = ()
+    complete_nets: tuple[str, ...] = ()
+    backbone_netclasses: tuple[str, ...] = ()
+    backbone_nets: tuple[str, ...] = ()
+    isolation_mm: float | None = None
+    isolation_exempt_footprints: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PlacementSettings:
+    enabled: bool = False
+
+
+@dataclass(frozen=True)
+class PnrConfig:
+    run: RunSettings
+    routing: RoutingSettings
+    critical: CriticalSettings
+    placement: PlacementSettings
+    source: str | None
+
+
+Check = Callable[[str, Any], Any]
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _positive_number(key: str, value: Any) -> float:
+    if not _is_number(value) or value <= 0:
+        raise ConfigError(f"{key}: expected a positive number, got {value!r}")
+    return float(value)
+
+
+def _positive_int(key: str, value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ConfigError(f"{key}: expected a positive integer, got {value!r}")
+    return value
+
+
+def _integer(key: str, value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ConfigError(f"{key}: expected an integer, got {value!r}")
+    return value
+
+
+def _boolean(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{key}: expected true or false, got {value!r}")
+    return value
+
+
+def _text(key: str, value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{key}: expected a non-empty string, got {value!r}")
+    return value
+
+
+def _texts(key: str, value: Any) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+        raise ConfigError(f"{key}: expected a list of non-empty strings, got {value!r}")
+    return tuple(value)
+
+
+def _widths(key: str, value: Any) -> Mapping[str, float]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key}: expected a table of net class = width in mm, got {value!r}")
+    return MappingProxyType({name: _positive_number(f"{key}.{name}", w) for name, w in value.items()})
+
+
+def _rotate(key: str, value: Any) -> str:
+    if value not in ("none", "passives", "all"):
+        raise ConfigError(f'{key}: expected "none", "passives" or "all", got {value!r}')
+    return value
+
+
+def _near(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{key}: expected an array of tables [[placement.near]], got {value!r}")
+    hints = []
+    for i, hint in enumerate(value):
+        if not isinstance(hint, dict):
+            raise ConfigError(f"{key}[{i}]: expected a table, got {hint!r}")
+        hints.append(MappingProxyType(_section(f"{key}[{i}]", hint, NEAR_KEYS)))
+    return tuple(hints)
+
+
+RUN_KEYS: dict[str, Check] = {
+    "engines": _texts, "seed": _integer, "attempts": _positive_int, "time_budget_min": _positive_number,
+}
+ROUTING_KEYS: dict[str, Check] = {
+    "grid_mm": _positive_number, "via_diameter_mm": _positive_number, "via_drill_mm": _positive_number,
+    "autoroute_width": _widths, "widen": _boolean, "keep_unlocked_copper": _boolean, "freerouting_jar": _text,
+    "java": _text, "freerouting_passes": _positive_int, "pathfinder_iterations": _positive_int,
+}
+COMPLETE_KEYS: dict[str, Check] = {
+    "netclasses": _texts, "nets": _texts, "isolation_mm": _positive_number, "isolation_exempt_footprints": _texts,
+}
+BACKBONE_KEYS: dict[str, Check] = {"netclasses": _texts, "nets": _texts}
+NEAR_KEYS: dict[str, Check] = {"part": _text, "pad": _text, "max_mm": _positive_number}
+PLACEMENT_KEYS: dict[str, Check] = {
+    "enabled": _boolean, "max_move_mm": _positive_number, "rotate": _rotate, "fixed": _texts,
+    "escape_halo_mm": _positive_number, "fine_pitch_mm": _positive_number, "near": _near,
+}
+
+
+def _section(prefix: str, table: Any, keys: dict[str, Check]) -> dict[str, Any]:
+    """Checks every key of one TOML table against its allowed keys and returns the converted values."""
+    if not isinstance(table, dict):
+        raise ConfigError(f"{prefix}: expected a table, got {table!r}")
+    out: dict[str, Any] = {}
+    for key, value in table.items():
+        dotted = f"{prefix}.{key}"
+        if key not in keys:
+            raise ConfigError(f"{dotted}: unknown key (allowed: {', '.join(sorted(keys))})")
+        out[key] = keys[key](dotted, value)
+    return out
+
+
+def config_path_for(board_path: str) -> str:
+    """<board>.pnr.toml for <board>.kicad_pcb."""
+    base = board_path[:-len(".kicad_pcb")] if board_path.endswith(".kicad_pcb") else board_path
+    return base + ".pnr.toml"
+
+
+def load_config(board_path: str, explicit_path: str | None = None) -> PnrConfig:
+    """Reads the configuration of a board: explicit_path if given, else <board>.pnr.toml when it exists, else the
+    defaults. Raises ConfigError for an unknown key, a wrong type, or placement enabled before milestone M3."""
+    path = explicit_path or config_path_for(board_path)
+    if not os.path.exists(path):
+        if explicit_path is not None:
+            raise ConfigError(f"{explicit_path}: configuration file not found")
+        return PnrConfig(RunSettings(), RoutingSettings(), CriticalSettings(), PlacementSettings(), None)
+    try:
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path}: not valid TOML: {e}") from e
+    for name in data:
+        if name not in ("run", "routing", "critical", "placement"):
+            raise ConfigError(f"{name}: unknown section (allowed: critical, placement, routing, run)")
+    run = _section("run", data.get("run", {}), RUN_KEYS)
+    routing = _section("routing", data.get("routing", {}), ROUTING_KEYS)
+    critical_table = data.get("critical", {})
+    if not isinstance(critical_table, dict):
+        raise ConfigError(f"critical: expected a table, got {critical_table!r}")
+    for name in critical_table:
+        if name not in ("complete", "backbone"):
+            raise ConfigError(f"critical.{name}: unknown table (allowed: backbone, complete)")
+    complete = _section("critical.complete", critical_table.get("complete", {}), COMPLETE_KEYS)
+    backbone = _section("critical.backbone", critical_table.get("backbone", {}), BACKBONE_KEYS)
+    placement = _section("placement", data.get("placement", {}), PLACEMENT_KEYS)
+    if placement.get("enabled", False):
+        raise ConfigError("placement.enabled: placement refinement is not implemented yet (milestone M3)")
+    critical = CriticalSettings(
+        complete_netclasses=complete.get("netclasses", ()), complete_nets=complete.get("nets", ()),
+        backbone_netclasses=backbone.get("netclasses", ()), backbone_nets=backbone.get("nets", ()),
+        isolation_mm=complete.get("isolation_mm"),
+        isolation_exempt_footprints=complete.get("isolation_exempt_footprints", ()))
+    return PnrConfig(RunSettings(**run), RoutingSettings(**routing), critical, PlacementSettings(enabled=False), path)

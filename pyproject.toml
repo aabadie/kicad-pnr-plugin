@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kicad-pnr"
+version = "0.1.0"
+description = "Place and route for KiCad boards: locked parts and critical nets by hand, the rest by selectable engines"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2", "scipy>=1.11"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-m 'not slow'"
+markers = [
+    "slow: runs on the F7 and gateway boards, minutes to hours",
+    "freerouting: needs Java 25 and the Freerouting jar",
+]
