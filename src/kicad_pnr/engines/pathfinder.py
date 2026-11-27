@@ -25,7 +25,7 @@ import random
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -84,6 +84,13 @@ def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> Pathfinder
                               neigh_mm=0.5, delta_mm=0.03, delta_hard_mm=0.02, widths=widths, fixed_nets=complete,
                               isolation_nets=iso, isolation_mm=config.critical.isolation_mm,
                               iterations=config.routing.pathfinder_iterations, seed=seed)
+
+
+def neck_width(route_width: float, pad_narrow_sides: Iterable[float], min_width: float) -> float:
+    """Width of the connections of a net whose SMD pads in the window have these narrow sides: never wider than the
+    narrowest pad, so that a route leaves a fine-pitch pin the way the pin's neighbours leave theirs (two POWER routes
+    of 0.25 mm cannot leave adjacent pads at 0.4 mm pitch), and never below the board minimum."""
+    return max(min_width, min([route_width, *pad_narrow_sides]))
 
 
 def disk(r_cells: float) -> np.ndarray:
@@ -494,12 +501,19 @@ class _Router:
             pcbnew.SaveBoard(self.path, self.b)
             return self.log
         items = self.obstacle_items()
+        min_w = tm(self.b.GetDesignSettings().m_TrackMinWidth)
+        pad_sides: dict[int, list[float]] = {}
+        for its in tasks:
+            for it in its:
+                if isinstance(it, pcbnew.PAD) and it.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
+                    pad_sides.setdefault(it.GetNetCode(), []).append(tm(min(it.GetSize().x, it.GetSize().y)))
         net_of_task: list[int] = []
         task_w: list[tuple[float, float]] = []
         for its in tasks:
             name = str(its[0].GetNetname())
-            net_of_task.append(its[0].GetNetCode())
-            task_w.append((self.width(name), self.clr(name)))
+            nc = its[0].GetNetCode()
+            net_of_task.append(nc)
+            task_w.append((neck_width(self.width(name), pad_sides.get(nc, []), min_w), self.clr(name)))
         task_nets = set(net_of_task)
         N = self.nx * self.ny
         smd = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
