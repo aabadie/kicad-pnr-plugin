@@ -1,0 +1,96 @@
+"""Repair stage (design 6.6, stage 5): the engines after the first one, on windows the tool computes itself.
+
+A window is the box of an unconnected item pair or of a DRC error, grown by a margin; boxes merge while their union
+stays within max_side_mm on both sides, so that one PathFinder run covers a cluster of problems but never a whole
+board. No coordinate is ever given by hand.
+"""
+import os
+import time
+from dataclasses import dataclass
+
+from kicad_pnr.config import PnrConfig
+from kicad_pnr.engines.base import RouteJob, make_engine
+from kicad_pnr.geometry import diff_models
+from kicad_pnr.kicad.apply import apply_changes
+from kicad_pnr.kicad.drc import DrcReport, DrcViolation, run_drc
+from kicad_pnr.kicad.files import copy_board
+from kicad_pnr.kicad.fill import fill_zones
+from kicad_pnr.kicad.read import read_board
+from kicad_pnr.model import Box, BoardModel, ChangeSet
+
+
+@dataclass(frozen=True)
+class RepairResult:
+    changes: ChangeSet
+    windows: tuple[Box, ...]
+    drc: DrcReport
+    notes: tuple[str, ...]
+
+
+def _box_of(v: DrcViolation, margin_mm: float) -> Box | None:
+    if not v.items:
+        return None
+    xs, ys = [i.x for i in v.items], [i.y for i in v.items]
+    return Box(min(xs), min(ys), max(xs), max(ys)).grow(margin_mm)
+
+
+def windows_from_drc(report: DrcReport, margin_mm: float = 3.0, max_side_mm: float = 40.0) -> list[Box]:
+    """Windows around the unconnected items and the DRC errors of a report, merged while the union of two boxes keeps
+    both sides within max_side_mm. A single problem larger than that keeps its own box."""
+    boxes = [b for v in report.unconnected + report.errors if (b := _box_of(v, margin_mm)) is not None]
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                u = boxes[i].union(boxes[j])
+                if u.width <= max_side_mm and u.height <= max_side_mm:
+                    boxes[i] = u
+                    del boxes[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return boxes
+
+
+def _clip(b: Box, outline: Box) -> Box:
+    return Box(max(b.x0, outline.x0), max(b.y0, outline.y0), min(b.x1, outline.x1), min(b.y1, outline.y1))
+
+
+def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig, engines: tuple[str, ...],
+           work_dir: str, deadline: float, rounds: int = 2) -> RepairResult:
+    """Copies board_path to out_path and runs each engine on each window there, applying the changes, then fills and
+    runs the DRC; up to `rounds` rounds, stopping once the board is clean or the deadline has passed. The windows are
+    clipped to the board outline. The change set returned is relative to `model` (the board at board_path)."""
+    copy_board(board_path, out_path)
+    fill_zones(out_path)
+    os.makedirs(work_dir, exist_ok=True)
+    drc = run_drc(out_path, os.path.join(work_dir, "repair-drc-0.json"))
+    used: list[Box] = []
+    notes: list[str] = []
+    for r in range(rounds):
+        if not drc.errors and not drc.unconnected:
+            break
+        if time.monotonic() >= deadline:
+            notes.append("repair stopped: no time left in the budget")
+            break
+        windows = [_clip(w, model.outline) for w in windows_from_drc(drc)]
+        notes.append(f"repair round {r + 1}: {len(windows)} window(s) for {len(drc.unconnected)} unconnected item(s) "
+                     f"and {len(drc.errors)} DRC error(s)")
+        for w in windows:
+            for name in engines:
+                if time.monotonic() >= deadline:
+                    break
+                job = RouteJob(out_path, read_board(out_path), config, work_dir, w, config.run.seed, deadline)
+                res = make_engine(name).route(job)
+                notes.extend(res.notes)
+                if not res.changes.is_empty():
+                    apply_changes(out_path, out_path, res.changes)
+            used.append(w)
+        fill_zones(out_path)
+        drc = run_drc(out_path, os.path.join(work_dir, f"repair-drc-{r + 1}.json"))
+    changes, missing = diff_models(model, read_board(out_path))
+    if missing:
+        notes.append(f"repair: {missing} locked item(s) of the input not found in the repaired board")
+    return RepairResult(changes, tuple(used), drc, tuple(notes))

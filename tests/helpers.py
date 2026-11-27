@@ -61,3 +61,35 @@ def unlock_net(path: str, net: str) -> int:
     from kicad_pnr.kicad.worker import run_in_kicad
 
     return run_in_kicad(_unlock_in_kicad, path, net)
+
+
+def drc_with_pairs(pairs: list[tuple[tuple[float, float], tuple[float, float]]]) -> "DrcReport":
+    """A DRC report with one unconnected item pair per entry and no error."""
+    from kicad_pnr.kicad.drc import DrcItem, DrcReport, DrcViolation
+
+    unconnected = tuple(DrcViolation("unconnected_items", "error", "Missing connection",
+                                     (DrcItem(f"a{i}", "a", a[0], a[1]), DrcItem(f"b{i}", "b", b[0], b[1])))
+                        for i, (a, b) in enumerate(pairs))
+    return DrcReport((), (), unconnected, 0, "")
+
+
+def empty_drc() -> "DrcReport":
+    from kicad_pnr.kicad.drc import DrcReport
+
+    return DrcReport((), (), (), 0, "")
+
+
+def half_routed(job: object, tmp_path: object) -> str:
+    """The tiny board with PathFinder run on its left half only, written to tmp_path/half.kicad_pcb."""
+    import os
+    from dataclasses import replace
+
+    from kicad_pnr.engines.pathfinder import PathfinderEngine
+    from kicad_pnr.kicad.apply import apply_changes
+    from kicad_pnr.model import Box
+
+    o = job.model.outline
+    res = PathfinderEngine().route(replace(job, window=Box(o.x0, o.y0, (o.x0 + o.x1) / 2, o.y1)))
+    out = os.path.join(str(tmp_path), "half.kicad_pcb")
+    apply_changes(job.board_path, out, res.changes)
+    return out
