@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.superpowers/
+*.pnr-runs/
+*.pnr.kicad_pcb
+*.pnr.kicad_pro
+*.pnr.kicad_dru
+*.pnr-bak-*
+*-backups/
+*.kicad_prl
+fp-info-cache
+~*.lck
