@@ -121,3 +121,37 @@ class BoardModel:
     net_classes: Mapping[str, NetClass]
     net_class_of: Mapping[str, str]
     has_dru: bool
+
+
+@dataclass(frozen=True)
+class NewTrack:
+    net: str
+    layer: str
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    width: float
+
+
+@dataclass(frozen=True)
+class NewVia:
+    net: str
+    x: float
+    y: float
+    diameter: float
+    drill: float
+
+
+@dataclass(frozen=True)
+class ChangeSet:
+    """What an engine or a stage changes on a board: unlocked items removed (by uuid), tracks and vias added."""
+    removed: frozenset[str] = frozenset()
+    tracks: frozenset[NewTrack] = frozenset()
+    vias: frozenset[NewVia] = frozenset()
+
+    def merged(self, o: "ChangeSet") -> "ChangeSet":
+        return ChangeSet(self.removed | o.removed, self.tracks | o.tracks, self.vias | o.vias)
+
+    def is_empty(self) -> bool:
+        return not (self.removed or self.tracks or self.vias)
