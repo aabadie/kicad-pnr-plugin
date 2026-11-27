@@ -212,7 +212,7 @@ class FreeroutingEngine:
             reason = "no time left in the budget"
         if reason:
             return EngineResult(ChangeSet(), time.monotonic() - start, (), (f"freerouting not run: {reason}",))
-        work = os.path.join(job.work_dir, "freerouting")
+        work = os.path.abspath(os.path.join(job.work_dir, "freerouting"))
         os.makedirs(work, exist_ok=True)
         dsn = os.path.join(work, "board.dsn")
         notes = list(prepare_dsn(job.board_path, dsn, job.model, cfg))

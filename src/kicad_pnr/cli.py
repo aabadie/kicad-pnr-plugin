@@ -27,6 +27,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    # the engines run in their own work folders (Freerouting with cwd set there): paths must not be relative
+    args.board = os.path.abspath(args.board)
+    if args.config:
+        args.config = os.path.abspath(args.config)
     if not os.path.exists(args.board):
         print(f"error: {args.board}: board not found")
         return 2

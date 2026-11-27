@@ -21,3 +21,21 @@ def test_missing_project_file_stops_with_2(tiny_board):
     os.remove(tiny_board.replace(".kicad_pcb", ".kicad_pro"))
     assert main(["check", tiny_board]) == 2
     assert main(["run", tiny_board]) == 2
+
+
+def test_a_relative_board_path_reaches_the_pipeline_as_an_absolute_path(tiny_board, monkeypatch):
+    import kicad_pnr.cli as cli
+    from kicad_pnr.pipeline import RunSummary
+
+    seen: list[str] = []
+
+    def fake_run(board: str, config, in_place: bool = False) -> RunSummary:
+        seen.append(board)
+        return RunSummary(board=board, output=None, run_dir="", exit_code=2, check=None, accept=None,
+                          stage_seconds={}, before={}, after={}, engine_notes=(), versions={}, seed=1)
+
+    monkeypatch.setattr(cli, "run_pipeline", fake_run)
+    monkeypatch.chdir(os.path.dirname(os.path.dirname(tiny_board)))
+    relative = os.path.relpath(tiny_board)
+    cli.main(["run", relative])
+    assert seen == [os.path.abspath(relative)]
