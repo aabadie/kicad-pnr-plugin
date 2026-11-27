@@ -4,6 +4,10 @@ import time
 import pytest
 
 from helpers import drc_with_pairs, half_routed
+from kicad_pnr.engines.base import EngineResult
+from kicad_pnr.model import ChangeSet, NewTrack
+import kicad_pnr.stages.repair as repair_module
+from kicad_pnr.config import load_config
 from kicad_pnr.kicad.read import read_board
 from kicad_pnr.stages.repair import repair, windows_from_drc
 
@@ -27,3 +31,23 @@ def test_repair_finishes_a_half_routed_tiny(tiny_job, tmp_path):
                  str(tmp_path), time.monotonic() + 600)
     assert res.windows, "the half-routed board left nothing to repair: the test proves nothing"
     assert res.drc.errors == () and res.drc.unconnected == ()
+
+
+class _ShortingEngine:
+    """An engine that joins J1.2 (SIG1) to J1.3 (SIG2) with a SIG1 track: a short the DRC flags. A track touching
+    pads of one net only would not do: KiCad gives it the net of those pads when it loads the board."""
+    name = "shorting"
+
+    def route(self, job):
+        bad = NewTrack("SIG1", "F.Cu", 103.0, 106.54, 103.0, 109.08, 0.2)
+        return EngineResult(ChangeSet(tracks=frozenset({bad})), 0.0, (), ())
+
+
+def test_repair_reverts_a_window_that_makes_the_board_worse(tiny_board, tmp_path, monkeypatch):
+    monkeypatch.setattr(repair_module, "make_engine", lambda name: _ShortingEngine())
+    model = read_board(tiny_board)
+    res = repair(tiny_board, str(tmp_path / "r.kicad_pcb"), model, load_config(tiny_board), ("shorting",),
+                 str(tmp_path), time.monotonic() + 600, rounds=1)
+    assert res.drc.errors == ()
+    assert res.changes.is_empty()
+    assert any("reverted" in n for n in res.notes)

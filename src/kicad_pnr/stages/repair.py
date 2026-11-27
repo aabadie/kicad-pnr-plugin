@@ -60,13 +60,18 @@ def _clip(b: Box, outline: Box) -> Box:
 
 def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig, engines: tuple[str, ...],
            work_dir: str, deadline: float, rounds: int = 2) -> RepairResult:
-    """Copies board_path to out_path and runs each engine on each window there, applying the changes, then fills and
-    runs the DRC; up to `rounds` rounds, stopping once the board is clean or the deadline has passed. The windows are
-    clipped to the board outline. The change set returned is relative to `model` (the board at board_path)."""
+    """Copies board_path to out_path and runs each engine on each window there; up to `rounds` rounds, stopping once
+    the board is clean or the deadline has passed. The windows are clipped to the board outline.
+
+    A window's result is kept only when it makes the board better: after it the DRC must find no more errors than
+    before and fewer errors and unconnected items together. Otherwise the board goes back to its state before that
+    window (an engine that does not converge, such as PathFinder in a crowded window, must not leave shorts behind).
+    The change set returned is relative to `model` (the board at board_path)."""
     copy_board(board_path, out_path)
     fill_zones(out_path)
     os.makedirs(work_dir, exist_ok=True)
     drc = run_drc(out_path, os.path.join(work_dir, "repair-drc-0.json"))
+    backup = os.path.join(work_dir, "repair-backup.kicad_pcb")
     used: list[Box] = []
     notes: list[str] = []
     for r in range(rounds):
@@ -78,18 +83,31 @@ def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig,
         windows = [_clip(w, model.outline) for w in windows_from_drc(drc)]
         notes.append(f"repair round {r + 1}: {len(windows)} window(s) for {len(drc.unconnected)} unconnected item(s) "
                      f"and {len(drc.errors)} DRC error(s)")
-        for w in windows:
+        for i, w in enumerate(windows):
             for name in engines:
                 if time.monotonic() >= deadline:
                     break
                 job = RouteJob(out_path, read_board(out_path), config, work_dir, w, config.run.seed, deadline)
                 res = make_engine(name).route(job)
                 notes.extend(res.notes)
-                if not res.changes.is_empty():
-                    apply_changes(out_path, out_path, res.changes)
+                if res.changes.is_empty():
+                    continue
+                copy_board(out_path, backup)
+                apply_changes(out_path, out_path, res.changes)
+                fill_zones(out_path)
+                trial = run_drc(out_path, os.path.join(work_dir, f"repair-r{r + 1}-w{i + 1}-{name}.json"))
+                where = f"repair round {r + 1}, window {i + 1}, {name}"
+                counts = (f"{len(trial.errors)} error(s) and {len(trial.unconnected)} unconnected item(s), against "
+                          f"{len(drc.errors)} and {len(drc.unconnected)} before")
+                worse = (len(trial.errors) > len(drc.errors) or
+                         len(trial.errors) + len(trial.unconnected) >= len(drc.errors) + len(drc.unconnected))
+                if worse:
+                    copy_board(backup, out_path)
+                    notes.append(f"{where}: reverted, {counts}")
+                else:
+                    drc = trial
+                    notes.append(f"{where}: kept, {counts}")
             used.append(w)
-        fill_zones(out_path)
-        drc = run_drc(out_path, os.path.join(work_dir, f"repair-drc-{r + 1}.json"))
     changes, missing = diff_models(model, read_board(out_path))
     if missing:
         notes.append(f"repair: {missing} locked item(s) of the input not found in the repaired board")

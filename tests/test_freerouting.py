@@ -7,7 +7,8 @@ import pytest
 from conftest import requires_freerouting
 from helpers import add_extra_zones
 from kicad_pnr.config import load_config
-from kicad_pnr.engines.freerouting import FreeroutingEngine, freerouting_command, jar_version, prepare_dsn
+from kicad_pnr.engines.freerouting import (FreeroutingEngine, fix_below_minimum_width, freerouting_command,
+                                           jar_version, prepare_dsn)
 from kicad_pnr.kicad.apply import apply_changes
 from kicad_pnr.kicad.drc import run_drc
 from kicad_pnr.kicad.fill import fill_zones
@@ -65,3 +66,12 @@ def test_prepare_dsn_survives_removing_several_zones(tiny_board, tmp_path):
     notes = prepare_dsn(tiny_board, str(tmp_path / "z.dsn"), read_board(tiny_board), load_config(tiny_board))
     assert any("2 outer pour(s) and 2 pour-only rule area(s) left out" in n and "2 isolation keep-out(s)" in n
                for n in notes)
+
+
+def test_tracks_below_the_minimum_width_are_widened(tiny_board, tmp_path):
+    from helpers import with_changes
+    from kicad_pnr.model import NewTrack
+
+    p = with_changes(tiny_board, tmp_path, tracks=[NewTrack("SIG3", "F.Cu", 118.0, 110.0, 119.0, 110.0, 0.09)])
+    assert fix_below_minimum_width(p) == 1
+    assert min(t.width for t in read_board(p).tracks) == pytest.approx(0.1)

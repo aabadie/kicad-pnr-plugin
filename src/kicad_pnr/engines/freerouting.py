@@ -160,6 +160,26 @@ def import_session(board_path: str, ses_path: str, out_path: str) -> int:
     return run_in_kicad(_import_in_kicad, out_path, ses_path, sizes)
 
 
+def _fix_width_in_kicad(path: str) -> int:
+    import pcbnew
+
+    board = pcbnew.LoadBoard(path)
+    minimum = board.GetDesignSettings().m_TrackMinWidth
+    fixed = 0
+    for t in board.GetTracks():
+        if t.Type() != pcbnew.PCB_VIA_T and t.GetWidth() < minimum:
+            t.SetWidth(minimum)
+            fixed += 1
+    pcbnew.SaveBoard(path, board)
+    return fixed
+
+
+def fix_below_minimum_width(path: str) -> int:
+    """Gives the board minimum width to every track narrower than it, in place: Freerouting necks tracks down at some
+    pins below the minimum (0.09 mm on the F7 for a 0.1 mm minimum). Returns how many tracks were widened."""
+    return run_in_kicad(_fix_width_in_kicad, path)
+
+
 def _net_names_in_kicad(path: str) -> list[str]:
     import pcbnew
 
@@ -223,12 +243,14 @@ class FreeroutingEngine:
                 continue
             out = os.path.join(work, f"routed{i}.kicad_pcb")
             fixed = import_session(job.board_path, ses, out)
+            widened = fix_below_minimum_width(out)
             fill_zones(out)
             drc = run_drc(out, os.path.join(work, f"routed{i}-drc.json"))
             routed = read_board(out)
             score = (len(drc.unconnected), len(drc.errors), len(routed.vias), _track_length(routed))
             notes.append(f"freerouting attempt {i}: {len(drc.unconnected)} unconnected, {len(drc.errors)} DRC errors, "
-                         f"{len(routed.vias)} vias, {fixed} via(s) resized to their class")
+                         f"{len(routed.vias)} vias, {fixed} via(s) resized to their class, {widened} track(s) widened to the "
+                         f"board minimum")
             if best is None or score < best[0]:
                 best = (score, routed, i)
         logs = tuple(log for _, _, log in runs)

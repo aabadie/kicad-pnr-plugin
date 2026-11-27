@@ -607,6 +607,8 @@ class _Router:
         paths: list[list[tuple[int, int]] | None] = [None] * len(tasks)
         pfac = s.pf0
         to_route = list(order)
+        bad: set[int] = set()
+        n_conf = 0
         for it_no in range(s.iterations):
             for k in to_route:
                 nc = net_of_task[k]
@@ -634,7 +636,7 @@ class _Router:
                 center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
                 cnt_c[wn] += center[nc]
                 cnt_v += vias[nc]
-            bad: set[int] = set()
+            bad = set()
             n_conf = 0
             hot = np.zeros(N, dtype=bool)
             for nc in task_nets:
@@ -667,6 +669,9 @@ class _Router:
                 near = {nc for nc in task_nets if bool(((center[nc][0] | center[nc][1]) & hot2).any())}
             to_route = [k for k in order if net_of_task[k] in bad or net_of_task[k] in near or paths[k] is None]
             random.Random(s.seed * 1000 + it_no).shuffle(to_route)
+        if bad:
+            self.log.append(f"pathfinder: not converged after {s.iterations} iterations: {n_conf} conflicting cells in "
+                            f"{len(bad)} nets")
         for k in range(len(tasks)):
             if paths[k] is None:
                 self.log.append("pathfinder: still unrouted: " + " -> ".join(self.describe(it) for it in tasks[k]))
@@ -931,7 +936,8 @@ class PathfinderEngine:
         with open(log_path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(log) + "\n")
         changes, missing = diff_models(job.model, read_board(copy))
-        notes = tuple(line for line in log if "still unrouted" in line or "connections written" in line)
+        notes = tuple(line for line in log
+                      if "still unrouted" in line or "connections written" in line or "not converged" in line)
         if missing:
             notes += (f"pathfinder: {missing} locked item(s) not found in the routed copy (kept from the input)",)
         return EngineResult(changes, time.monotonic() - start, (log_path,), notes)
