@@ -21,7 +21,8 @@ Backends (routing.pathfinder_backend): "python" runs the A* below; "rust" runs t
 routing.pathfinder_threads above 1, the connections of one pass are cut, in their seeded order, into batches of
 connections of different nets whose terminal boxes (grown by the routing width and clearance) do not overlap; the
 connections of a batch are routed in parallel against the occupancy at the start of the batch, then merged in order.
-The result is deterministic for a given seed and thread count but differs from the sequential one.
+The result depends only on the seed, not on the thread count; it can differ from the sequential one (on three F7
+repair windows it did not). The clearance check at the end of each pass runs on the same threads.
 """
 import fnmatch
 import heapq
@@ -743,11 +744,14 @@ class _Router:
             bad = set()
             n_conf = 0
             hot = np.zeros(N, dtype=bool)
-            for nc in task_nets:
-                wn = net_w[nc]
-                w, c = task_w[net_of_task.index(nc)]
-                others = {wo: (cnt_c[wo] - (center[nc] if wo == wn else 0)) for wo in widths}
-                conf_t, conf_v = conflicts(others, cnt_v - vias[nc], w, c)
+            nets = list(task_nets)
+            check = [others_of(net_of_task.index(nc)) for nc in nets]
+            if s.backend == "rust":
+                confs = load_pfcore().conflicts_batch(self.nx, self.ny, [self.conflict_job(*a) for a in check],
+                                                      s.step_mm, s.threads)
+            else:
+                confs = [conflicts(*a) for a in check]
+            for nc, (conf_t, conf_v) in zip(nets, confs):
                 hit_t = conf_t & center[nc]
                 hit_v = conf_v & vias[nc]
                 n = int(hit_t.sum() + hit_v.sum())
