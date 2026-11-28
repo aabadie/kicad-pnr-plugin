@@ -41,8 +41,8 @@ class RoutingSettings:
     freerouting_timeout_min: int | None = None
     freerouting_optimizer: bool = True
     pathfinder_iterations: int = 60
-    # "python": the reference A*; "rust": the pfcore extension (build it with rust/build.sh).
-    pathfinder_backend: str = "python"
+    # "rust" (default): the pfcore extension, built with rust/build.sh; "python": the reference A*, same paths.
+    pathfinder_backend: str = "rust"
     # Threads of the rust backend: above 1, the connections of one negotiation pass whose boxes do not overlap are
     # routed in parallel against the occupancy at the start of their batch.
     pathfinder_threads: int = 1

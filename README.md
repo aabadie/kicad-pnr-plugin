@@ -46,7 +46,7 @@ board load and save); 4 threads saved another 0 to 26 %. Build it with cargo (no
 and select it in BOARD.pnr.toml:
 
     [routing]
-    pathfinder_backend = "rust"   # default "python"
+    pathfinder_backend = "python" # default "rust"; "python" is the reference router
     pathfinder_threads = 1        # above 1: connections with disjoint boxes routed in parallel
 
 Without the built extension, a run with `pathfinder_backend = "rust"` does not route with PathFinder and says so in

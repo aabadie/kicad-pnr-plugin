@@ -56,10 +56,10 @@ def test_freerouting_early_stop_keys(tmp_path):
 def test_pathfinder_backend_and_threads_keys(tmp_path):
     toml = tmp_path / "b.pnr.toml"
     cfg = load_config(str(tmp_path / "b.kicad_pcb"))
-    assert cfg.routing.pathfinder_backend == "python" and cfg.routing.pathfinder_threads == 1
-    toml.write_text('[routing]\npathfinder_backend = "rust"\npathfinder_threads = 4\n')
+    assert cfg.routing.pathfinder_backend == "rust" and cfg.routing.pathfinder_threads == 1
+    toml.write_text('[routing]\npathfinder_backend = "python"\npathfinder_threads = 4\n')
     cfg = load_config(str(tmp_path / "b.kicad_pcb"), str(toml))
-    assert cfg.routing.pathfinder_backend == "rust" and cfg.routing.pathfinder_threads == 4
+    assert cfg.routing.pathfinder_backend == "python" and cfg.routing.pathfinder_threads == 4
     toml.write_text('[routing]\npathfinder_backend = "cuda"\n')
     with pytest.raises(ConfigError, match=r"routing\.pathfinder_backend"):
         load_config(str(tmp_path / "b.kicad_pcb"), str(toml))

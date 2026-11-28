@@ -72,7 +72,8 @@ def test_rust_backend_gives_the_python_result_on_tiny(tiny_job, half):
     o = tiny_job.model.outline
     job = replace(tiny_job, window=Box(o.x0, o.y0, (o.x0 + o.x1) / 2, o.y1) if half else None)
     rust = replace(job.config.routing, pathfinder_backend="rust")
-    py = PathfinderEngine().route(job)
+    python = replace(job.config.routing, pathfinder_backend="python")
+    py = PathfinderEngine().route(replace(job, config=replace(job.config, routing=python)))
     rs = PathfinderEngine().route(replace(job, config=replace(job.config, routing=rust)))
     assert rs.changes == py.changes and not py.changes.is_empty()
 
