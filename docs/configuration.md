@@ -37,6 +37,16 @@ key (for example `routing.grid`), and the run stops with exit code 2.
 | `repair_strategy` | list of "pathfinder", "exact" | ["pathfinder"] | Strategies tried in turn on each repair window. |
 | `repair_exact_max_connections` | positive integer | 12 | The exact solver leaves windows with more missing connections alone. |
 | `repair_exact_time_limit_s` | positive number | 60 | HiGHS time limit per window (the best solution found is used). |
+| `split_aware_nets` | list of net patterns (fnmatch) | [] | Nets whose return current must keep its reference plane: PathFinder adds `split_cost` to every cell of F.Cu or B.Cu over a change of net or a void of the layer's reference plane. |
+| `split_cost` | positive number or "forbid" | 50 | Extra cost of such a cell (one grid step costs 1); "forbid" closes those cells to the split-aware nets. |
+| `split_allow_mm` | number >= 0 | 2.0 | Crossings within this distance of an allowed crossing point cost nothing extra. |
+| `split_crossings` | list of [x, y] (board mm) | none | Allowed crossing points; when absent, the stitching capacitors are found on the board (two pads on two plane nets of the reference layer, each over copper of its own net). |
+| `reference_layer` | table "F.Cu" / "B.Cu" = layer name | nearest inner layer with copper zones | Reference plane of each routed layer (on a 4-layer board F.Cu over In1.Cu, B.Cu over In2.Cu). |
+| `split_reroute` | bool | false | After the bulk router, the unlocked copper of the split-aware nets that cross a split away from every allowed crossing is removed, so that the repair stage routes them again, split-aware (Freerouting does not see the planes). |
+
+`kicad-pnr review BOARD [--nets PATTERNS] [--fill]` lists the split crossings and voids of the split-aware nets of a
+routed board (each track sampled every 0.25 mm; a void shorter than 0.75 mm is an antipad), with the crossings near an
+allowed point marked "covered"; exit code 1 when a crossing is not covered.
 
 ## [critical.complete] and [critical.backbone]
 

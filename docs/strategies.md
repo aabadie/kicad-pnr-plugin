@@ -31,6 +31,17 @@
   paths). Options: `pathfinder_reroute = "connection"` re-routes only the connections in conflict;
   `pathfinder_global_tile_mm` routes globally on tiles first and confines each detailed search to its corridor.
   Limits: it does not always converge in a crowded window; the repair stage then reverts that window.
+- **split-aware routing** (`routing.split_aware_nets`, PathFinder): the reference plane of each routed layer (F.Cu:
+  In1.Cu, B.Cu: the last inner layer, or `reference_layer`) is rasterised on the grid from its filled zones, net by net,
+  with the via and pad antipads closed (holes up to a via plus 0.7 mm). Split cells: voids and cells where the net
+  changes, grown by half the track width of the aware nets, minus the disks of `split_allow_mm` around the allowed
+  crossings (stitching capacitors or `split_crossings`). The A* of an aware connection adds `split_cost` to each split
+  cell it enters (same sum in the python and rust backends), or may not enter them with "forbid"; it then detours to
+  a stitching capacitor or changes layer. The global tile step adds `split_cost` per tile step between two tiles of
+  different dominant reference nets with no allowed cell in either. Freerouting does not see it: with
+  `split_reroute`, the aware nets it routed across a split away from a capacitor are ripped before the repair stage.
+  Limits: vias of the aware nets (layer changes of the return current) are not costed; with "forbid" a connection
+  whose pads sit on two islands with no allowed crossing is left unrouted.
 - **exact** (repair strategy or engine): 0/1 multi-commodity flow on a coarse grid (pitch at least the width plus
   the clearance of every net in the window, a multiple of `grid_mm`, at least 0.2 mm), one commodity per missing
   connection, 4-neighbour arcs on F.Cu and B.Cu, through vias, one net per cell, via clearance constraints;
