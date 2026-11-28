@@ -8,7 +8,8 @@ class LockedItemError(RuntimeError):
     """A change set asked to remove a locked item."""
 
 
-def _apply_in_kicad(path: str, removed: list[str], tracks: list[NewTrack], vias: list[NewVia]) -> list[str]:
+def _apply_in_kicad(path: str, removed: list[str], tracks: list[NewTrack], vias: list[NewVia],
+                    lock: bool = False) -> list[str]:
     """Runs in the KiCad child. Returns the locked uuids asked for removal, and then changes nothing."""
     import pcbnew
 
@@ -39,6 +40,7 @@ def _apply_in_kicad(path: str, removed: list[str], tracks: list[NewTrack], vias:
         item.SetWidth(pcbnew.FromMM(t.width))
         item.SetLayer(board.GetLayerID(t.layer))
         item.SetNet(net(t.net))
+        item.SetLocked(lock)
         board.Add(item)
     for v in vias:
         item = pcbnew.PCB_VIA(board)
@@ -48,6 +50,7 @@ def _apply_in_kicad(path: str, removed: list[str], tracks: list[NewTrack], vias:
         item.SetWidth(pcbnew.FromMM(v.diameter))
         item.SetDrill(pcbnew.FromMM(v.drill))
         item.SetNet(net(v.net))
+        item.SetLocked(lock)
         board.Add(item)
     pcbnew.SaveBoard(path, board)
     return []
@@ -57,11 +60,12 @@ def _order(t: NewTrack | NewVia) -> tuple[object, ...]:
     return tuple(vars(t).values())
 
 
-def apply_changes(src: str, dst: str, changes: ChangeSet) -> None:
-    """Copies src to dst (board and project files), then removes and adds the items of the change set in dst.
+def apply_changes(src: str, dst: str, changes: ChangeSet, lock: bool = False) -> None:
+    """Copies src to dst (board and project files), then removes and adds the items of the change set in dst (locked
+    when lock is true: pre-routes such as the escape routes).
     Raises LockedItemError, leaving dst a plain copy, when the change set removes a locked item."""
     copy_board(src, dst)
     locked = run_in_kicad(_apply_in_kicad, dst, sorted(changes.removed), sorted(changes.tracks, key=_order),
-                          sorted(changes.vias, key=_order))
+                          sorted(changes.vias, key=_order), lock)
     if locked:
         raise LockedItemError(f"the change set removes locked items: {locked[:5]}")

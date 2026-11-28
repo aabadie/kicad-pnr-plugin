@@ -45,4 +45,8 @@ def make_engine(name: str) -> Engine:
         from kicad_pnr.engines.pathfinder import PathfinderEngine
 
         return PathfinderEngine()
+    if name == "exact":
+        from kicad_pnr.engines.exact import ExactEngine
+
+        return ExactEngine()
     raise ValueError(f"unknown engine {name!r} (known: {', '.join(ENGINE_NAMES)})")

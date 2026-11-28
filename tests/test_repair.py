@@ -74,3 +74,34 @@ def test_a_window_not_fixed_is_retried_with_a_larger_margin(tiny_board, tmp_path
     repair(tiny_board, str(tmp_path / "r.kicad_pcb"), read_board(tiny_board), load_config(tiny_board),
            ("nochange",), str(tmp_path), time.monotonic() + 600)
     assert margins == [3.0, 8.0]
+
+
+def test_repair_strategy_replaces_pathfinder_by_the_ordered_strategies(tiny_board, tmp_path, monkeypatch):
+    import dataclasses
+
+    called: list[str] = []
+
+    def recording(name):
+        called.append(name)
+        return _NoChangeEngine()
+
+    monkeypatch.setattr(repair_module, "make_engine", recording)
+    cfg = load_config(tiny_board)
+    cfg = dataclasses.replace(cfg, routing=dataclasses.replace(cfg.routing, repair_strategy=("pathfinder", "exact")))
+    repair(tiny_board, str(tmp_path / "r.kicad_pcb"), read_board(tiny_board), cfg, ("pathfinder",), str(tmp_path),
+           time.monotonic() + 600, rounds=1)
+    assert called and called[:2] == ["pathfinder", "exact"] and set(called) == {"pathfinder", "exact"}
+
+
+def test_exact_strategy_repairs_the_tiny_board(tiny_board, tmp_path):
+    import dataclasses
+
+    cfg = load_config(tiny_board)
+    cfg = dataclasses.replace(cfg, routing=dataclasses.replace(cfg.routing, repair_strategy=("exact",),
+                                                               repair_exact_time_limit_s=10.0))
+    model = read_board(tiny_board)
+    res = repair(tiny_board, str(tmp_path / "r.kicad_pcb"), model, cfg, ("pathfinder",), str(tmp_path),
+                 time.monotonic() + 600, rounds=1)
+    assert any("exact:" in n for n in res.notes), res.notes
+    assert any(", exact: kept" in n for n in res.notes), res.notes
+    assert res.drc.errors == ()

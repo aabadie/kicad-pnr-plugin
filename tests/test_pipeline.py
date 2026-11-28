@@ -24,3 +24,13 @@ def test_run_tiny_end_to_end(tiny_board):
 
 def test_run_with_pathfinder_only(tiny_board):
     assert main(["run", tiny_board, "--engines", "pathfinder"]) == 0
+
+
+def test_run_with_escape_routes_as_locked_preroutes(tiny_board):
+    toml = tiny_board.replace(".kicad_pcb", ".pnr.toml")
+    with open(toml, "a") as fh:
+        fh.write('\n[escape]\nenabled = true\nparts = ["U1"]\n')
+    code = main(["run", tiny_board, "--engines", "pathfinder"])
+    rep = json.load(open(latest_report(tiny_board)))
+    assert any(n.startswith("escape: U1 6/6") for n in rep["engine_notes"]), rep["engine_notes"]
+    assert code == 0

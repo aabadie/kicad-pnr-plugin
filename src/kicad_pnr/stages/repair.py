@@ -61,6 +61,17 @@ def _clip(b: Box, outline: Box) -> Box:
 REPAIR_MARGINS_MM: tuple[float, ...] = (3.0, 8.0)
 
 
+def strategies_for(engines: tuple[str, ...], config: PnrConfig) -> list[str]:
+    """The engines run on each repair window: "pathfinder" in run.engines stands for the ordered list
+    routing.repair_strategy; a name already listed is not run twice."""
+    out: list[str] = []
+    for name in engines:
+        for n in (config.routing.repair_strategy if name == "pathfinder" else (name,)):
+            if n not in out:
+                out.append(n)
+    return out
+
+
 def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig, engines: tuple[str, ...],
            work_dir: str, deadline: float, rounds: int = 2) -> RepairResult:
     """Copies board_path to out_path and runs each engine on each window there; up to `rounds` rounds, stopping once
@@ -92,7 +103,7 @@ def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig,
         notes.append(f"repair round {r + 1}: {len(windows)} window(s) with a {margin:g} mm margin for "
                      f"{len(drc.unconnected)} unconnected item(s) and {len(drc.errors)} DRC error(s)")
         for i, w in enumerate(windows):
-            for name in engines:
+            for name in strategies_for(engines, config):
                 if time.monotonic() >= deadline:
                     break
                 job = RouteJob(out_path, read_board(out_path), config, work_dir, w, config.run.seed, deadline)

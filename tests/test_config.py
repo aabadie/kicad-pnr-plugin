@@ -81,3 +81,46 @@ def test_net_layers_key(tmp_path):
     toml.write_text('[routing]\nnet_layers = { "ETH_*" = "In1.Cu" }\n')
     with pytest.raises(ConfigError, match=r"routing\.net_layers"):
         load_config(str(tmp_path / "b.kicad_pcb"), str(toml))
+
+
+def test_repair_strategy_keys(tmp_path):
+    cfg = load_config(str(tmp_path / "b.kicad_pcb"))
+    assert cfg.routing.repair_strategy == ("pathfinder",)
+    assert (cfg.routing.repair_exact_max_connections, cfg.routing.repair_exact_time_limit_s) == (12, 60.0)
+    (tmp_path / "b.pnr.toml").write_text('[routing]\nrepair_strategy = ["pathfinder", "exact"]\n'
+                                         'repair_exact_max_connections = 6\nrepair_exact_time_limit_s = 20\n')
+    cfg = load_config(str(tmp_path / "b.kicad_pcb"))
+    assert cfg.routing.repair_strategy == ("pathfinder", "exact")
+    assert (cfg.routing.repair_exact_max_connections, cfg.routing.repair_exact_time_limit_s) == (6, 20.0)
+    (tmp_path / "b.pnr.toml").write_text('[routing]\nrepair_strategy = ["pathfinder", "magic"]\n')
+    with pytest.raises(ConfigError, match=r"routing\.repair_strategy"):
+        load_config(str(tmp_path / "b.kicad_pcb"))
+
+
+def test_escape_section(tmp_path):
+    cfg = load_config(str(tmp_path / "b.kicad_pcb"))
+    assert (cfg.escape.enabled, cfg.escape.parts, cfg.escape.margin_mm) == (False, (), 1.0)
+    (tmp_path / "b.pnr.toml").write_text('[escape]\nenabled = true\nparts = ["U10"]\nmargin_mm = 1.5\n'
+                                         'time_limit_s = 30\n')
+    cfg = load_config(str(tmp_path / "b.kicad_pcb"))
+    assert (cfg.escape.enabled, cfg.escape.parts, cfg.escape.margin_mm, cfg.escape.time_limit_s) == \
+        (True, ("U10",), 1.5, 30.0)
+    (tmp_path / "b.pnr.toml").write_text('[escape]\npins = ["U10"]\n')
+    with pytest.raises(ConfigError, match=r"escape\.pins"):
+        load_config(str(tmp_path / "b.kicad_pcb"))
+
+
+@pytest.mark.parametrize("text, key", [
+    ('[run]\nengines = ["freerouting", "nope"]\n', r"run\.engines"),
+    ('[routing]\npathfinder_backend = "c"\n', r"routing\.pathfinder_backend"),
+    ('[routing]\npathfinder_reroute = "all"\n', r"routing\.pathfinder_reroute"),
+    ('[routing]\npathfinder_global_tile_mm = -1\n', r"routing\.pathfinder_global_tile_mm"),
+    ('[routing]\nnet_layers = { "USB*" = "In1.Cu" }\n', r"routing\.net_layers"),
+    ('[routing]\nfreerouting_optimizer = 1\n', r"routing\.freerouting_optimizer"),
+    ('[routing]\nfreerouting_timeout_min = 0\n', r"routing\.freerouting_timeout_min"),
+    ('[nope]\nx = 1\n', r"nope"),
+])
+def test_every_strategy_key_is_validated(tmp_path, text, key):
+    (tmp_path / "b.pnr.toml").write_text(text)
+    with pytest.raises(ConfigError, match=key):
+        load_config(str(tmp_path / "b.kicad_pcb"))

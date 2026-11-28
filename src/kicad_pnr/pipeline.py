@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from kicad_pnr import __version__
 from kicad_pnr.config import PnrConfig
 from kicad_pnr.engines.base import RouteJob, make_engine
+from kicad_pnr.engines.escape import escape_routes
 from kicad_pnr.kicad.apply import apply_changes
 from kicad_pnr.kicad.drc import DrcReport, run_drc
 from kicad_pnr.kicad.files import board_base, copy_board, project_file, require_project
@@ -157,6 +158,17 @@ def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> 
             return summary
         preroute_manual(check_rep)
         notes.append("preroute: manual pre-routes (v1)")
+        if config.escape.enabled and config.escape.parts:
+            t = time.monotonic()
+            esc = escape_routes(model, config)
+            notes.extend(esc.notes)
+            if not esc.changes.is_empty():
+                escaped = os.path.join(run_dir, "00-escape.kicad_pcb")
+                apply_changes(inp, escaped, esc.changes, lock=True)
+                fill_zones(escaped)
+                inp = escaped
+                model = read_board(inp)
+            seconds["escape"] = time.monotonic() - t
         engines = config.run.engines
         t = time.monotonic()
         current = os.path.join(run_dir, "01-route.kicad_pcb")

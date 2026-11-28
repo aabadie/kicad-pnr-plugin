@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
+from kicad_pnr.engines import ENGINE_NAMES
+
 
 class ConfigError(ValueError):
     """A key, a type or a value of the board configuration file is wrong."""
@@ -61,6 +63,12 @@ class RoutingSettings:
     # pathfinder_reroute = "net", and 38 passes (68 s instead of 79 s) with "connection".
     pathfinder_global_tile_mm: float = 0.0
     pathfinder_global_min_mm: float = 20.0
+    # Strategies tried in turn on each repair window in place of "pathfinder" in run.engines: "pathfinder" (the
+    # negotiated A*) and "exact" (0/1 multi-commodity flow solved by HiGHS, engines/exact.py), the latter only for
+    # windows of at most repair_exact_max_connections missing connections, within repair_exact_time_limit_s.
+    repair_strategy: tuple[str, ...] = ("pathfinder",)
+    repair_exact_max_connections: int = 12
+    repair_exact_time_limit_s: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -79,12 +87,22 @@ class PlacementSettings:
 
 
 @dataclass(frozen=True)
+class EscapeSettings:
+    """Escape routing of fine-pitch parts before the main router (engines/escape.py)."""
+    enabled: bool = False
+    parts: tuple[str, ...] = ()
+    margin_mm: float = 1.0
+    time_limit_s: float = 60.0
+
+
+@dataclass(frozen=True)
 class PnrConfig:
     run: RunSettings
     routing: RoutingSettings
     critical: CriticalSettings
     placement: PlacementSettings
     source: str | None
+    escape: EscapeSettings = EscapeSettings()
 
 
 Check = Callable[[str, Any], Any]
@@ -169,6 +187,26 @@ def _reroute(key: str, value: Any) -> str:
     return value
 
 
+def _engines(key: str, value: Any) -> tuple[str, ...]:
+    names = _texts(key, value)
+    for n in names:
+        if n not in ENGINE_NAMES:
+            raise ConfigError(f"{key}: unknown engine {n!r} (known: {', '.join(ENGINE_NAMES)})")
+    if not names:
+        raise ConfigError(f"{key}: expected at least one engine")
+    return names
+
+
+def _strategies(key: str, value: Any) -> tuple[str, ...]:
+    names = _texts(key, value)
+    for n in names:
+        if n not in ("pathfinder", "exact"):
+            raise ConfigError(f'{key}: unknown strategy {n!r} (known: "pathfinder", "exact")')
+    if not names:
+        raise ConfigError(f"{key}: expected at least one strategy")
+    return names
+
+
 def _near(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
     if not isinstance(value, list):
         raise ConfigError(f"{key}: expected an array of tables [[placement.near]], got {value!r}")
@@ -181,7 +219,7 @@ def _near(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
 
 
 RUN_KEYS: dict[str, Check] = {
-    "engines": _texts, "seed": _integer, "attempts": _positive_int, "time_budget_min": _positive_number,
+    "engines": _engines, "seed": _integer, "attempts": _positive_int, "time_budget_min": _positive_number,
 }
 ROUTING_KEYS: dict[str, Check] = {
     "grid_mm": _positive_number, "via_diameter_mm": _positive_number, "via_drill_mm": _positive_number,
@@ -190,7 +228,11 @@ ROUTING_KEYS: dict[str, Check] = {
     "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean, "net_layers": _net_layers,
     "pathfinder_backend": _backend, "pathfinder_threads": _positive_int,
     "pathfinder_reroute": _reroute, "pathfinder_global_tile_mm": _nonnegative_number,
-    "pathfinder_global_min_mm": _nonnegative_number,
+    "pathfinder_global_min_mm": _nonnegative_number, "repair_strategy": _strategies,
+    "repair_exact_max_connections": _positive_int, "repair_exact_time_limit_s": _positive_number,
+}
+ESCAPE_KEYS: dict[str, Check] = {
+    "enabled": _boolean, "parts": _texts, "margin_mm": _positive_number, "time_limit_s": _positive_number,
 }
 COMPLETE_KEYS: dict[str, Check] = {
     "netclasses": _texts, "nets": _texts, "isolation_mm": _positive_number, "isolation_exempt_footprints": _texts,
@@ -236,8 +278,8 @@ def load_config(board_path: str, explicit_path: str | None = None) -> PnrConfig:
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path}: not valid TOML: {e}") from e
     for name in data:
-        if name not in ("run", "routing", "critical", "placement"):
-            raise ConfigError(f"{name}: unknown section (allowed: critical, placement, routing, run)")
+        if name not in ("run", "routing", "critical", "placement", "escape"):
+            raise ConfigError(f"{name}: unknown section (allowed: critical, escape, placement, routing, run)")
     run = _section("run", data.get("run", {}), RUN_KEYS)
     routing = _section("routing", data.get("routing", {}), ROUTING_KEYS)
     critical_table = data.get("critical", {})
@@ -248,6 +290,7 @@ def load_config(board_path: str, explicit_path: str | None = None) -> PnrConfig:
             raise ConfigError(f"critical.{name}: unknown table (allowed: backbone, complete)")
     complete = _section("critical.complete", critical_table.get("complete", {}), COMPLETE_KEYS)
     backbone = _section("critical.backbone", critical_table.get("backbone", {}), BACKBONE_KEYS)
+    escape = _section("escape", data.get("escape", {}), ESCAPE_KEYS)
     placement = _section("placement", data.get("placement", {}), PLACEMENT_KEYS)
     if placement.get("enabled", False):
         raise ConfigError("placement.enabled: placement refinement is not implemented yet (milestone M3)")
@@ -256,4 +299,5 @@ def load_config(board_path: str, explicit_path: str | None = None) -> PnrConfig:
         backbone_netclasses=backbone.get("netclasses", ()), backbone_nets=backbone.get("nets", ()),
         isolation_mm=complete.get("isolation_mm"),
         isolation_exempt_footprints=complete.get("isolation_exempt_footprints", ()))
-    return PnrConfig(RunSettings(**run), RoutingSettings(**routing), critical, PlacementSettings(enabled=False), path)
+    return PnrConfig(RunSettings(**run), RoutingSettings(**routing), critical, PlacementSettings(enabled=False), path,
+                     EscapeSettings(**escape))
