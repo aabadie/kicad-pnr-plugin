@@ -128,3 +128,11 @@ def test_parallel_rust_backend_routes_tiny_and_does_not_depend_on_the_thread_cou
     r = run_drc(out, str(tmp_path / "drc.json"))
     assert r.errors == () and r.unconnected == ()
     assert off45_tracks(read_board(out)) == []
+
+
+def test_split_aware_nets_without_a_reference_plane_route_as_before(tiny_job):
+    routing = replace(tiny_job.config.routing, split_aware_nets=("SIG*",))
+    res = PathfinderEngine().route(replace(tiny_job, config=replace(tiny_job.config, routing=routing)))
+    log = open(res.log_paths[0], encoding="utf-8").read()
+    assert "split-aware nets" in log and "split cells F 0 B 0" in log
+    assert res.changes == PathfinderEngine().route(tiny_job).changes

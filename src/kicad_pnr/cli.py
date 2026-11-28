@@ -1,5 +1,5 @@
-"""Command line: python3 -m kicad_pnr check|run|place BOARD (design 6.1). Exit codes: 0 complete, 1 partial (place:
-rules broken), 2 stopped."""
+"""Command line: python3 -m kicad_pnr check|run|place|review BOARD (design 6.1). Exit codes: 0 complete, 1 partial
+(place: rules broken; review: a split crossing far from any allowed crossing), 2 stopped."""
 import argparse
 import os
 from dataclasses import replace
@@ -27,6 +27,11 @@ def _parser() -> argparse.ArgumentParser:
     pl.add_argument("board")
     pl.add_argument("--config", help="configuration file (default: <board>.pnr.toml next to the board)")
     pl.add_argument("--method", choices=("global", "ring"), help="override placement.method")
+    rv = sub.add_parser("review", help="split crossings of the split-aware nets over their reference planes")
+    rv.add_argument("board")
+    rv.add_argument("--config", help="configuration file (default: <board>.pnr.toml next to the board)")
+    rv.add_argument("--nets", help="comma-separated net patterns (default: routing.split_aware_nets)")
+    rv.add_argument("--fill", action="store_true", help="fill the zones first (always done when one is not filled)")
     return p
 
 
@@ -59,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if rep.blocking else 0
     if args.command == "place":
         return _place(args, config)
+    if args.command == "review":
+        return _review(args, config)
     run = config.run
     if args.engines:
         run = replace(run, engines=tuple(e.strip() for e in args.engines.split(",") if e.strip()))
@@ -96,3 +103,28 @@ def _place(args: argparse.Namespace, config: PnrConfig) -> int:
     for v in res.fit.violations[:20]:
         print(f"violation: {v.kind}: {v.message}")
     return 1 if res.fit.violations else 0
+
+
+def _review(args: argparse.Namespace, config: PnrConfig) -> int:
+    from kicad_pnr.kicad.planes import review_splits
+
+    r = config.routing
+    patterns = [p.strip() for p in args.nets.split(",") if p.strip()] if args.nets else list(r.split_aware_nets)
+    if not patterns:
+        print("error: no split-aware nets: set routing.split_aware_nets or give --nets")
+        return 2
+    rev = review_splits(args.board, patterns, r.reference_layer, r.split_crossings, r.split_allow_mm, args.fill)
+    print("reference planes: " + ", ".join(f"{k} over {v or 'none'}" for k, v in rev.reference.items()))
+    if r.split_crossings is None:
+        print(f"stitching capacitors: {len(rev.stitches)} " + " ".join(name for name, _, _ in rev.stitches))
+    for net in sorted(rev.lengths):
+        cs = [c for c in rev.crossings if c.net == net]
+        vs = [v for v in rev.voids if v.net == net]
+        parts = [f"split {c.nets[0]}/{c.nets[1]} under {c.layer} at ({c.x:.1f}, {c.y:.1f})"
+                 f"{' covered' if c.covered else ''}" for c in cs]
+        parts += [f"void of {v.length_mm:.2f} mm under {v.layer} at ({v.x:.1f}, {v.y:.1f})" for v in vs]
+        print(f"  {net:24s} {rev.lengths[net]:7.1f} mm  {'; '.join(parts) if parts else 'ok'}")
+    print(f"split crossings {len(rev.crossings)}, covered {len(rev.crossings) - len(rev.uncovered)} (within "
+          f"{r.split_allow_mm:g} mm of an allowed crossing), voids {len(rev.voids)}, nets "
+          f"{len(rev.lengths)}")
+    return 1 if rev.uncovered else 0

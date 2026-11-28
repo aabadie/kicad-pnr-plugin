@@ -9,6 +9,10 @@ layers of a tile, without capacity. Every connection is routed by A* on the tile
 cost (1 + history) x (1 + pressure x over-use), over-use counted in nets; after each pass the over-used edges raise
 their history and the connections through an over-used edge are routed again, until no edge is over-used or the
 passes run out.
+
+Split-aware connections (routing.split_aware_nets) also pay a penalty on the planar edges that join two tiles of
+different reference nets (the net under most of each tile, a void counting as a net of its own), unless either tile
+holds a cell where a crossing is allowed; with the crossing forbidden, those edges are closed to them.
 """
 import heapq
 import math
@@ -81,6 +85,42 @@ def tile_capacities(passable: np.ndarray, nx: int, ny: int, t: int, step_mm: flo
     return TileGrid(nx, ny, t, tx_n, ty_n, cap)
 
 
+def _dominant(ref: np.ndarray, nx: int, ny: int, t: int, tx_n: int, ty_n: int) -> np.ndarray:
+    """(ty_n, tx_n) reference net under most cells of each tile (ref: flat over the grid)."""
+    out = np.zeros((ty_n, tx_n), dtype=np.int64)
+    m = ref.reshape(ny, nx)
+    for ty in range(ty_n):
+        for tx in range(tx_n):
+            vals, counts = np.unique(m[ty * t:(ty + 1) * t, tx * t:(tx + 1) * t], return_counts=True)
+            out[ty, tx] = vals[int(np.argmax(counts))]
+    return out
+
+
+def split_penalties(g: TileGrid, ref: np.ndarray, allowed: np.ndarray, penalty: float) -> np.ndarray:
+    """Per planar edge: penalty when the two tiles have different dominant reference nets on that layer (ref (2, N)
+    reference net per cell, 0 a void, -1 no reference layer) and neither holds an allowed cell (allowed (2, N)), else
+    0."""
+    out = np.zeros(len(g.cap), dtype=np.float64)
+    for L in range(2):
+        if (ref[L] < 0).all():
+            continue
+        dom = _dominant(ref[L], g.nx, g.ny, g.t, g.tx_n, g.ty_n)
+        ok = np.zeros((g.ty_n, g.tx_n), dtype=bool)
+        am = allowed[L].reshape(g.ny, g.nx)
+        for ty in range(g.ty_n):
+            for tx in range(g.tx_n):
+                ok[ty, tx] = am[ty * g.t:(ty + 1) * g.t, tx * g.t:(tx + 1) * g.t].any()
+        for ty in range(g.ty_n):
+            for tx in range(g.tx_n - 1):
+                if dom[ty, tx] != dom[ty, tx + 1] and not (ok[ty, tx] or ok[ty, tx + 1]):
+                    out[g.h_edge(L, tx, ty)] = penalty
+        for ty in range(g.ty_n - 1):
+            for tx in range(g.tx_n):
+                if dom[ty, tx] != dom[ty + 1, tx] and not (ok[ty, tx] or ok[ty + 1, tx]):
+                    out[g.v_edge(L, tx, ty)] = penalty
+    return out
+
+
 def _neighbours(g: TileGrid, node: int) -> list[tuple[int, int]]:
     """(neighbour node, edge id or -1 for the via) of a node L * tiles + tile."""
     tiles = g.tx_n * g.ty_n
@@ -125,6 +165,8 @@ def tile_astar(g: TileGrid, src: list[int], dst: list[int], edge_cost: np.ndarra
             break
         for m, e in adj[n]:
             ng = gc + (via_cost if e < 0 else float(edge_cost[e]))
+            if math.isinf(ng):
+                continue
             if ng < best.get(m, 1e18):
                 best[m] = ng
                 came[m] = n
@@ -143,11 +185,13 @@ def _edges_of(path: list[int], adj: list[list[tuple[int, int]]]) -> list[int]:
 
 
 def global_route(g: TileGrid, terminals: list[tuple[list[int], list[int]] | None], nets: list[int], order: list[int],
-                 via_cost: float, pf0: float, pf_grow: float, hf: float, passes: int
+                 via_cost: float, pf0: float, pf_grow: float, hf: float, passes: int,
+                 split_pen: np.ndarray | None = None, aware: list[bool] | None = None
                  ) -> tuple[list[list[int] | None], dict[str, int]]:
     """Negotiated congestion on the tiles. terminals[k]: (source nodes, goal nodes) of connection k, None for a
-    connection left out. Returns the node path of every connection and {"passes", "overflow"} (the over-use, in
-    nets, left after the last pass)."""
+    connection left out. split_pen (per edge, inf: closed) is added to the cost of the connections k with aware[k].
+    Returns the node path of every connection and {"passes", "overflow"} (the over-use, in nets, left after the
+    last pass)."""
     tiles = g.tx_n * g.ty_n
     adj = [_neighbours(g, n) for n in range(2 * tiles)]
     n_e = len(g.cap)
@@ -180,6 +224,8 @@ def global_route(g: TileGrid, terminals: list[tuple[list[int], list[int]] | None
             mine[list(per_net[nets[k]])] = True
             extra = np.where(mine, 0, np.maximum(0, use + 1 - g.cap))
             cost = (1.0 + hist) * (1.0 + pfac * extra)
+            if split_pen is not None and aware is not None and aware[k]:
+                cost = cost + split_pen
             src, dst = terminals[k]
             p = tile_astar(g, src, dst, cost, via_cost, adj)
             paths[k] = p

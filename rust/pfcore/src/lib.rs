@@ -90,7 +90,7 @@ fn dst_of(
 /// One A* search; returns [(cell, layer)] (layer 2: the via into the plane) or None.
 #[pyfunction]
 #[pyo3(signature = (nx, ny, src_c, src_l, dst_c, dst_l, conf_t, conf_v, hist, pfac, passable, via_block, bend,
-                    via_cost, box_cells=None, plane_goal=None, plane_hd=None, plane_cu=None))]
+                    via_cost, box_cells=None, plane_goal=None, plane_hd=None, plane_cu=None, split=None))]
 #[allow(clippy::too_many_arguments)]
 fn astar(
     py: Python<'_>,
@@ -112,8 +112,13 @@ fn astar(
     plane_goal: Option<PyReadonlyArray1<'_, bool>>,
     plane_hd: Option<PyReadonlyArray1<'_, f64>>,
     plane_cu: Option<PyReadonlyArray2<'_, bool>>,
+    split: Option<PyReadonlyArray2<'_, f64>>,
 ) -> PyResult<Option<Vec<(i64, i64)>>> {
     let n = nx * ny;
+    let split = match &split {
+        Some(a) => Some(layers(a, n, "split")?),
+        None => None,
+    };
     let g = Grids {
         nx,
         ny,
@@ -122,6 +127,7 @@ fn astar(
         hist: layers(&hist, n, "hist")?,
         passable: layers(&passable, n, "passable")?,
         via_block: flat(&via_block, n, "via_block")?,
+        split,
     };
     let src = terminals(&src_c, &src_l, n, "src")?;
     if src.is_empty() {
@@ -146,6 +152,7 @@ struct Job<'a> {
     passable: [&'a [bool]; 2],
     via_block: &'a [bool],
     plane: Option<Plane<'a>>,
+    split: bool,
 }
 
 type JobArrays<'py> = (
@@ -179,9 +186,10 @@ fn pool(threads: usize) -> PyResult<Arc<rayon::ThreadPool>> {
 
 /// Independent searches, each tried with every box of `boxes` in turn (None: the whole grid) until one finds a
 /// path, run on `threads` threads. Each job is (src_c, src_l, dst_c, dst_l, conf_t, conf_v, passable, via_block,
-/// plane_goal, plane_hd, plane_cu); hist and pfac are shared. The result keeps the order of the jobs.
+/// plane_goal, plane_hd, plane_cu); hist and pfac are shared. split (2, N), when given, is the extra cost of the
+/// jobs whose split_jobs entry is true. The result keeps the order of the jobs.
 #[pyfunction]
-#[pyo3(signature = (nx, ny, jobs, hist, pfac, bend, via_cost, boxes, threads))]
+#[pyo3(signature = (nx, ny, jobs, hist, pfac, bend, via_cost, boxes, threads, split=None, split_jobs=None))]
 #[allow(clippy::too_many_arguments)]
 fn astar_batch(
     py: Python<'_>,
@@ -194,11 +202,22 @@ fn astar_batch(
     via_cost: f64,
     boxes: Vec<Option<i64>>,
     threads: usize,
+    split: Option<PyReadonlyArray2<'_, f64>>,
+    split_jobs: Option<Vec<bool>>,
 ) -> PyResult<Vec<Option<Vec<(i64, i64)>>>> {
     let n = nx * ny;
     let hist = layers(&hist, n, "hist")?;
+    let split = match &split {
+        Some(a) => Some(layers(a, n, "split")?),
+        None => None,
+    };
+    if let Some(f) = &split_jobs {
+        if f.len() != jobs.len() {
+            return Err(PyValueError::new_err("split_jobs: expected one flag per job"));
+        }
+    }
     let mut parsed: Vec<Job> = Vec::with_capacity(jobs.len());
-    for j in jobs.iter() {
+    for (q, j) in jobs.iter().enumerate() {
         let src = terminals(&j.0, &j.1, n, "src")?;
         if src.is_empty() {
             return Err(PyValueError::new_err("src: no cell"));
@@ -216,11 +235,21 @@ fn astar_batch(
             passable: layers(&j.6, n, "passable")?,
             via_block: flat(&j.7, n, "via_block")?,
             plane,
+            split: split_jobs.as_ref().is_some_and(|f| f[q]),
         });
     }
     let p = Params { pfac, bend, via_cost };
     let run = |j: &Job| -> Option<Path> {
-        let g = Grids { nx, ny, conf_t: j.conf_t, conf_v: j.conf_v, hist, passable: j.passable, via_block: j.via_block };
+        let g = Grids {
+            nx,
+            ny,
+            conf_t: j.conf_t,
+            conf_v: j.conf_v,
+            hist,
+            passable: j.passable,
+            via_block: j.via_block,
+            split: if j.split { split } else { None },
+        };
         boxes.iter().find_map(|&b| search::astar(&g, &j.src, j.dst.as_deref(), &p, b, j.plane.as_ref()))
     };
     let pool = pool(threads.max(1))?;

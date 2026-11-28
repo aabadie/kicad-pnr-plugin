@@ -69,6 +69,18 @@ class RoutingSettings:
     repair_strategy: tuple[str, ...] = ("pathfinder",)
     repair_exact_max_connections: int = 12
     repair_exact_time_limit_s: float = 60.0
+    # Split-aware nets (fnmatch patterns): PathFinder adds split_cost to every cell where the reference plane of the
+    # track's layer changes net or has a void (math.inf for "forbid": the cell is closed to them), except within
+    # split_allow_mm of an allowed crossing: the points of split_crossings, or when it is None the stitching
+    # capacitors found on the board. reference_layer: "F.Cu" / "B.Cu" -> its reference layer (default: the nearest
+    # inner layer with copper zones). split_reroute: after the bulk router, the unlocked copper of the aware nets that
+    # cross a split elsewhere is removed, so that the repair stage routes them again.
+    split_aware_nets: tuple[str, ...] = ()
+    split_crossings: tuple[tuple[float, float], ...] | None = None
+    split_cost: float = 50.0
+    split_allow_mm: float = 2.0
+    reference_layer: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    split_reroute: bool = False
 
 
 @dataclass(frozen=True)
@@ -212,6 +224,31 @@ def _reroute(key: str, value: Any) -> str:
     return value
 
 
+def _split_cost(key: str, value: Any) -> float:
+    if value == "forbid":
+        return math.inf
+    if not _is_number(value) or value <= 0:
+        raise ConfigError(f'{key}: expected a positive number or "forbid", got {value!r}')
+    return float(value)
+
+
+def _points(key: str, value: Any) -> tuple[tuple[float, float], ...]:
+    if not isinstance(value, list) or not all(isinstance(p, list) and len(p) == 2 and all(_is_number(v) for v in p)
+                                              for p in value):
+        raise ConfigError(f"{key}: expected a list of [x, y] in mm, got {value!r}")
+    return tuple((float(p[0]), float(p[1])) for p in value)
+
+
+def _reference_layers(key: str, value: Any) -> Mapping[str, str]:
+    if not isinstance(value, dict):
+        raise ConfigError(f'{key}: expected a table of "F.Cu" or "B.Cu" = layer name, got {value!r}')
+    for k, v in value.items():
+        if k not in ("F.Cu", "B.Cu"):
+            raise ConfigError(f'{key}.{k}: expected "F.Cu" or "B.Cu" as the routed layer')
+        _text(f"{key}.{k}", v)
+    return MappingProxyType(dict(value))
+
+
 def _engines(key: str, value: Any) -> tuple[str, ...]:
     names = _texts(key, value)
     for n in names:
@@ -319,6 +356,8 @@ ROUTING_KEYS: dict[str, Check] = {
     "pathfinder_reroute": _reroute, "pathfinder_global_tile_mm": _nonnegative_number,
     "pathfinder_global_min_mm": _nonnegative_number, "repair_strategy": _strategies,
     "repair_exact_max_connections": _positive_int, "repair_exact_time_limit_s": _positive_number,
+    "split_aware_nets": _texts, "split_crossings": _points, "split_cost": _split_cost,
+    "split_allow_mm": _nonnegative_number, "reference_layer": _reference_layers, "split_reroute": _boolean,
 }
 ESCAPE_KEYS: dict[str, Check] = {
     "enabled": _boolean, "parts": _texts, "margin_mm": _positive_number, "time_limit_s": _positive_number,

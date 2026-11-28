@@ -51,10 +51,12 @@ from scipy import ndimage
 
 from kicad_pnr.config import PnrConfig
 from kicad_pnr.engines import pathfinder_global as gl
+from kicad_pnr.engines import splits as sp
 from kicad_pnr.engines.base import EngineResult, RouteJob
 from kicad_pnr.geometry import diff_models
 from kicad_pnr.kicad.files import copy_board
 from kicad_pnr.kicad.fill import fill_board
+from kicad_pnr.kicad.planes import reference_layers
 from kicad_pnr.kicad.read import read_board
 from kicad_pnr.kicad.worker import run_in_kicad
 from kicad_pnr.model import BoardModel, ChangeSet
@@ -121,6 +123,14 @@ class PathfinderSettings:
     global_min_mm: float = 20.0
     # net name -> the only layer (0 F.Cu, 1 B.Cu) its tracks may use, without vias (routing.net_layers)
     net_layer: Mapping[str, int] = field(default_factory=dict)
+    # split-aware nets (routing.split_aware_nets, names), the extra cost of a split cell (inf: forbidden), the
+    # allowed crossings (None: the stitching capacitors) within split_allow_mm, and the reference layer of F.Cu and
+    # B.Cu by name (empty: the nearest inner layer with copper zones)
+    split_nets: frozenset[str] = frozenset()
+    split_cost: float = 50.0
+    split_allow_mm: float = 2.0
+    split_points: tuple[Point, ...] | None = None
+    reference_layer: Mapping[str, str] = field(default_factory=dict)
 
 
 def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> PathfinderSettings:
@@ -144,7 +154,12 @@ def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> Pathfinder
                               global_min_mm=config.routing.pathfinder_global_min_mm,
                               net_layer={n: (0 if layer == "F.Cu" else 1) for n in model.net_class_of
                                          for pat, layer in config.routing.net_layers.items()
-                                         if fnmatch.fnmatchcase(n, pat) and n not in complete})
+                                         if fnmatch.fnmatchcase(n, pat) and n not in complete},
+                              split_nets=frozenset(n for n in model.net_class_of if n not in complete and any(
+                                  fnmatch.fnmatchcase(n, pat) for pat in config.routing.split_aware_nets)),
+                              split_cost=config.routing.split_cost, split_allow_mm=config.routing.split_allow_mm,
+                              split_points=config.routing.split_crossings,
+                              reference_layer=dict(config.routing.reference_layer))
 
 
 def neck_width(route_width: float, pad_narrow_sides: Iterable[float], min_width: float) -> float:
@@ -469,6 +484,45 @@ class _Router:
                 res[L] = np.flatnonzero(m)
         return res
 
+    # ---------------------------------------------------------------- split reference planes
+    def split_map(self, band_mm: float) -> tuple[sp.SplitMap, int]:
+        """The split cells of the reference planes of F.Cu and B.Cu (filled copper, antipads closed), and the number
+        of allowed crossings found (routing.split_crossings, else the stitching capacitors)."""
+        pcbnew, tm = self.pcbnew, self.pcbnew.ToMM
+        st = self.s.step_mm
+        ref = np.full((2, self.ny, self.nx), -1, dtype=np.int32)
+        allowed = np.zeros((2, self.ny, self.nx), dtype=bool)
+        close_r = (self.s.via_diameter_mm / 2 + 0.35) / st
+        allow_r = self.s.split_allow_mm / st
+        n_points = 0
+        caps = [(f.GetReference(), list(f.Pads())) for f in self.b.GetFootprints()
+                if f.GetReference().startswith("C") and len(f.Pads()) == 2]
+        refs = reference_layers(self.b, self.s.reference_layer)
+        for L, layer in enumerate(refs[int(cu)] for cu in self.layers):
+            if layer is None:
+                continue
+            ref[L] = 0
+            for z in self.b.Zones():
+                if z.GetIsRuleArea() or z.GetNetCode() <= 0 or not z.IsOnLayer(layer):
+                    continue
+                m = np.zeros((self.ny, self.nx), dtype=bool)
+                self.poly(m, z.GetFilledPolysList(layer))
+                m = sp.close_antipads(m, close_r)
+                ref[L][m & (ref[L] == 0)] = z.GetNetCode()
+            if self.s.split_points is not None:
+                points = list(self.s.split_points)
+            else:
+                cells = [(name, [(p.GetNetCode(), int(round((tm(p.GetPosition().x) - self.x0) / st)),
+                                  int(round((tm(p.GetPosition().y) - self.y0) / st))) for p in pads])
+                         for name, pads in caps]
+                found = set(sp.stitching_points(ref[L], cells))
+                points = [(tm(f.GetPosition().x), tm(f.GetPosition().y)) for f in self.b.GetFootprints()
+                          if f.GetReference() in found]
+            n_points += len(points)
+            for x, y in points:
+                allowed[L] |= sp.disk_at(self.nx, self.ny, (x - self.x0) / st, (y - self.y0) / st, allow_r)
+        return sp.split_map(ref, band_mm / st, allowed), n_points
+
     # ---------------------------------------------------------------- hard obstacles
     def hard_masks(self, half: float) -> list[np.ndarray]:
         """Per layer: the board-edge band where the centre of a track (or via) of half width `half` may not go."""
@@ -681,10 +735,19 @@ class _Router:
             goal_of[nc] = (g, hd, cu)
         order = sorted(range(len(tasks)), key=lambda k: 0 if dsts[k] is None else self.span(srcs[k], dsts[k]))
         x0, y0, x1, y1 = self.zone
+        split = None
+        aware = {nc for nc in task_nets if self.b.GetNetInfo().GetNetItem(nc).GetNetname() in s.split_nets}
+        if aware:
+            band = max(task_w[k][0] for k in range(len(tasks)) if net_of_task[k] in aware) / 2
+            split, n_points = self.split_map(band)
+            self.log.append(f"pathfinder: split-aware nets {len(aware)}, split cells F {int(split.mask[0].sum())} "
+                            f"B {int(split.mask[1].sum())}, allowed crossings {n_points}, cost "
+                            f"{'forbidden' if math.isinf(s.split_cost) else s.split_cost}")
         corridors = None
         if s.global_tile_mm > 0 and (x1 - x0) * (y1 - y0) > s.global_min_mm ** 2:
-            corridors = self.corridors(srcs, dsts, net_of_task, order, common, ref_w + ref_c)
-        paths, stats = self.negotiate(srcs, dsts, net_of_task, task_w, free_by_net, goal_of, order, corridors)
+            corridors = self.corridors(srcs, dsts, net_of_task, order, common, ref_w + ref_c, split, aware)
+        paths, stats = self.negotiate(srcs, dsts, net_of_task, task_w, free_by_net, goal_of, order, corridors,
+                                      split, aware)
         if corridors is not None:
             self.log.append(f"pathfinder: corridors left: {len(stats['fallbacks'])} without a path in theirs, "
                             f"{len(stats['released'])} still in conflict after {CORRIDOR_PASSES} passes")
@@ -700,13 +763,16 @@ class _Router:
                   net_of_task: list[int], task_w: list[tuple[float, float]],
                   free_by_net: Mapping[int, tuple[np.ndarray, np.ndarray]],
                   goal_of: Mapping[int, tuple[np.ndarray, np.ndarray, list[np.ndarray]]],
-                  order: list[int], corridors: list[np.ndarray | None] | None = None
+                  order: list[int], corridors: list[np.ndarray | None] | None = None,
+                  split: sp.SplitMap | None = None, aware: set[int] | None = None
                   ) -> tuple[list[list[tuple[int, int]] | None], dict[str, object]]:
         """The negotiated-congestion passes over the connections (cell grid only, no board): their paths and the
         statistics of the passes (passes, conflicting cells and nets at the end, connections routed in each pass,
         connections without a path in the first pass, connections that left their corridor). corridors[k]: the
         only cells (both layers) connection k may use, None for the whole window; a connection with no path in its
-        corridor, or routed again in more than CORRIDOR_PASSES passes, is routed in the whole window from then on."""
+        corridor, or routed again in more than CORRIDOR_PASSES passes, is routed in the whole window from then on.
+        split: the split cells of the reference planes; the connections of the nets in aware pay s.split_cost on
+        them (or may not use them when it is inf)."""
         s = self.s
         n_tasks = len(net_of_task)
         task_nets = set(net_of_task)
@@ -729,6 +795,14 @@ class _Router:
         corridor = list(corridors) if corridors is not None else [None] * n_tasks
         fallbacks: list[int] = []
         released: list[int] = []
+        is_aware = [split is not None and aware is not None and net_of_task[k] in aware for k in range(n_tasks)]
+        forbid = math.isinf(s.split_cost)
+        split_cost = None
+        if split is not None and any(is_aware) and not forbid:
+            split_cost = np.ascontiguousarray(split.mask * s.split_cost, dtype=np.float64)
+
+        def split_of(k: int) -> np.ndarray | None:
+            return split_cost if is_aware[k] else None
 
         def rip(k: int) -> None:
             """Removes connection k from the occupancy."""
@@ -771,6 +845,8 @@ class _Router:
             passable, vi_block = free_by_net[nc]
             if corridor[k] is not None:
                 passable = passable & corridor[k][None, :]
+            if forbid and is_aware[k]:
+                passable = passable & ~split.mask
             if vias[nc].any():
                 if s.backend == "rust":
                     near_own = load_pfcore().dilate_disk(self.nx, self.ny, vias[nc], hole_r)
@@ -785,7 +861,8 @@ class _Router:
             while True:
                 passable, vi_block = free(k)
                 for box in boxes:
-                    path = search(srcs[k], dsts[k], conf_t, conf_v, hist, pfac, passable, vi_block, box, plane)
+                    path = search(srcs[k], dsts[k], conf_t, conf_v, hist, pfac, passable, vi_block, box, plane,
+                                  split_of(k))
                     if path is not None:
                         return path
                 if corridor[k] is None:
@@ -822,7 +899,8 @@ class _Router:
                         plane = goal_of.get(net_of_task[k]) if dsts[k] is None else None
                         jobs.append(_job(srcs[k], dsts[k], conf_t, conf_v, passable, vi_block, plane))
                     found = load_pfcore().astar_batch(self.nx, self.ny, jobs, hist, float(pfac), s.bend, s.via_cost,
-                                                      list(boxes), s.threads)
+                                                      list(boxes), s.threads, split_cost,
+                                                      [is_aware[k] for k in batch] if split_cost is not None else None)
                     for k, path, (conf_t, conf_v) in zip(batch, found, conf):
                         if path is None and corridor[k] is not None:
                             path = search_in(k, conf_t, conf_v)
@@ -884,10 +962,12 @@ class _Router:
 
     def corridors(self, srcs: list[dict[int, np.ndarray]], dsts: list[dict[int, np.ndarray] | None],
                   net_of_task: list[int], order: list[int], common: np.ndarray,
-                  pitch_mm: float) -> list[np.ndarray | None]:
+                  pitch_mm: float, split: sp.SplitMap | None = None,
+                  aware: set[int] | None = None) -> list[np.ndarray | None]:
         """Global routing on tiles (pathfinder_global): the corridor of every connection, None for a plane drop or
         a connection without a tile path. common: the cells passable for the reference class, pitch_mm its track
-        width plus clearance."""
+        width plus clearance. The connections of the nets in aware pay s.split_cost (in tile steps) on the tile
+        edges across a split of their reference plane."""
         s = self.s
         t = max(2, int(round(s.global_tile_mm / s.step_mm)))
         g = gl.tile_capacities(common, self.nx, self.ny, t, s.step_mm, pitch_mm)
@@ -898,8 +978,13 @@ class _Router:
 
         terms: list[tuple[list[int], list[int]] | None] = [
             None if dst is None else (nodes(src), nodes(dst)) for src, dst in zip(srcs, dsts)]
+        pen = None
+        flags = None
+        if split is not None and aware:
+            pen = gl.split_penalties(g, split.ref, split.allowed, s.split_cost)
+            flags = [nc in aware for nc in net_of_task]
         tpaths, st = gl.global_route(g, terms, net_of_task, order, s.via_cost / t, s.pf0, s.pf_grow, s.hf,
-                                     s.iterations)
+                                     s.iterations, pen, flags)
         self.log.append(f"pathfinder: global routing on {g.tx_n} x {g.ty_n} tiles of {t} cells: {st['passes']} "
                         f"passes, overflow {st['overflow']}")
         return [None if tp is None else gl.corridor(g, tp) for tp in tpaths]
@@ -994,9 +1079,11 @@ class _Router:
     def astar(self, src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, conf_t: np.ndarray,
               conf_v: np.ndarray, hist: np.ndarray, pfac: float, passable0: np.ndarray, via_block: np.ndarray,
               box: int | None = None,
-              plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None = None) -> list[tuple[int, int]] | None:
+              plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None = None,
+              split: np.ndarray | None = None) -> list[tuple[int, int]] | None:
         """A* over (cell, layer, direction) inside a window around the terminals (box cells of margin, None: the
-        whole grid). dst None: the goal is a via into the plane or own copper already joined to it."""
+        whole grid). dst None: the goal is a via into the plane or own copper already joined to it. split (2, N):
+        extra cost of entering each cell, added to the congestion cost."""
         nx, ny = self.nx, self.ny
         bend, via_cost0 = self.s.bend, self.s.via_cost
         if dst is None and box is not None:
@@ -1020,7 +1107,10 @@ class _Router:
 
         passable_np = [crop(passable0[L]).copy() for L in range(2)]
         h0, h1 = crop(hist[0]), crop(hist[1])
-        cost = [((1.0 + (h0, h1)[L]) * (1.0 + pfac * crop(conf_t[L]))).tolist() for L in range(2)]
+        cost = [((1.0 + (h0, h1)[L]) * (1.0 + pfac * crop(conf_t[L]))) for L in range(2)]
+        if split is not None:
+            cost = [cost[L] + crop(split[L]) for L in range(2)]
+        cost = [cost[L].tolist() for L in range(2)]
         via_ok = (~crop(via_block)).tolist()
         via_cost = (via_cost0 * (1.0 + pfac * crop(conf_v)) * (1.0 + 0.5 * (h0 + h1))).tolist()
         goal_np = [np.zeros(lw * lh, dtype=bool), np.zeros(lw * lh, dtype=bool)]
@@ -1114,13 +1204,15 @@ class _Router:
     def astar_rust(self, src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, conf_t: np.ndarray,
                    conf_v: np.ndarray, hist: np.ndarray, pfac: float, passable0: np.ndarray, via_block: np.ndarray,
                    box: int | None = None,
-                   plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None = None) -> list[tuple[int, int]] | None:
+                   plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None = None,
+                   split: np.ndarray | None = None) -> list[tuple[int, int]] | None:
         """astar() in the pfcore extension: same arguments, same path."""
         sc, sl = _terminal_arrays(src)
         dc, dl = _terminal_arrays(dst) if dst is not None else (None, None)
         pg, hd, cu = _plane_arrays(plane) if dst is None else (None, None, None)
         return load_pfcore().astar(self.nx, self.ny, sc, sl, dc, dl, _c(conf_t), _c(conf_v), _c(hist), float(pfac),
-                                   _c(passable0), _c(via_block), self.s.bend, self.s.via_cost, box, pg, hd, cu)
+                                   _c(passable0), _c(via_block), self.s.bend, self.s.via_cost, box, pg, hd, cu,
+                                   None if split is None else _c(split))
 
     # ---------------------------------------------------------------- step 4: copper
     def add_via(self, net: object, x: float, y: float, placed: list[tuple[int, float, float]]) -> None:

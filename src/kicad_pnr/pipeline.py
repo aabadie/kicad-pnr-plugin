@@ -26,6 +26,7 @@ from kicad_pnr.kicad.apply import apply_changes
 from kicad_pnr.kicad.drc import DrcReport, run_drc
 from kicad_pnr.kicad.files import board_base, copy_board, project_file, require_project
 from kicad_pnr.kicad.fill import fill_zones
+from kicad_pnr.kicad.planes import review_splits, strip_nets
 from kicad_pnr.kicad.read import read_board
 from kicad_pnr.model import BoardModel, ChangeSet
 from kicad_pnr.stages.accept import AcceptReport, accept
@@ -119,6 +120,22 @@ def _drc_summary(drc: DrcReport) -> dict[str, object]:
             "warnings": len(drc.warnings)}
 
 
+def _split_reroute(current: str, run_dir: str, config: PnrConfig) -> tuple[str, str]:
+    """routing.split_reroute: the unlocked copper of the split-aware nets that cross a split away from every allowed
+    crossing is removed (on a copy), so that the repair stage routes them again, split-aware."""
+    r = config.routing
+    rev = review_splits(current, r.split_aware_nets, r.reference_layer, r.split_crossings, r.split_allow_mm)
+    nets = sorted({c.net for c in rev.uncovered})
+    if not nets:
+        return current, f"split reroute: {len(rev.crossings)} split crossing(s), all near an allowed crossing"
+    out = os.path.join(run_dir, "01-split.kicad_pcb")
+    copy_board(current, out)
+    removed = strip_nets(out, nets)
+    fill_zones(out)
+    return out, (f"split reroute: {len(rev.uncovered)} of {len(rev.crossings)} split crossing(s) away from an allowed "
+                 f"crossing; {removed} item(s) of {len(nets)} net(s) removed for the repair stage")
+
+
 def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> RunSummary:
     """Runs the whole pipeline on a board and writes the report; see the module docstring."""
     start = time.monotonic()
@@ -183,6 +200,10 @@ def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> 
         if len(engines) > 1:
             t = time.monotonic()
             fill_zones(current)
+            r = config.routing
+            if r.split_reroute and r.split_aware_nets:
+                current, note = _split_reroute(current, run_dir, config)
+                notes.append(note)
             drc1 = run_drc(current, os.path.join(run_dir, "01-route-drc.json"))
             if (drc1.errors or drc1.unconnected) and time.monotonic() < deadline:
                 repaired = os.path.join(run_dir, "02-repair.kicad_pcb")

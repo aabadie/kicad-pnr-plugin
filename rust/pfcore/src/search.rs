@@ -24,6 +24,8 @@ pub struct Grids<'a> {
     pub hist: [&'a [f64]; 2],
     pub passable: [&'a [bool]; 2],
     pub via_block: &'a [bool],
+    /// Extra cost per cell of a split-aware connection (split cells of its reference plane), None for the others.
+    pub split: Option<[&'a [f64]; 2]>,
 }
 
 /// The plane goal of a connection without a destination: via cells into the plane, the heuristic (distance to the
@@ -183,7 +185,11 @@ pub fn astar(
     let passable = |l: usize, c: usize| -> bool { g.passable[l][glob(c)] || extra[l][c] };
     let cost = |l: usize, c: usize| -> f64 {
         let gc = glob(c);
-        (1.0 + g.hist[l][gc]) * (1.0 + p.pfac * (g.conf_t[l][gc] as u8 as f64))
+        let base = (1.0 + g.hist[l][gc]) * (1.0 + p.pfac * (g.conf_t[l][gc] as u8 as f64));
+        match g.split {
+            Some(s) => base + s[l][gc],
+            None => base,
+        }
     };
     let via_cost = |c: usize| -> f64 {
         let gc = glob(c);
