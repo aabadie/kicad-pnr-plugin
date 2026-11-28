@@ -37,13 +37,20 @@ def jar_version(jar_path: str) -> tuple[int, int, int]:
 
 
 def freerouting_command(config: PnrConfig, dsn: str, ses: str, threads: int) -> list[str]:
-    """The command line of one Freerouting run. 2.x: no GUI, no usage data, max_passes; 1.x: the old -mp flag."""
+    """The command line of one Freerouting run. 2.x: no GUI, no usage data, max_passes, and the optional job timeout
+    and optimiser switch; 1.x: the old -mp flag."""
     jar = os.path.expanduser(config.routing.freerouting_jar)
     passes = config.routing.freerouting_passes
     if jar_version(jar)[0] >= 2:
-        return [config.routing.java, "-jar", jar, "--gui.enabled=false",
-                "--usage_and_diagnostic_data.disable_analytics=true", "-de", dsn, "-do", ses,
-                f"--router.autorouter.max_passes={passes}", "-mt", str(threads)]
+        cmd = [config.routing.java, "-jar", jar, "--gui.enabled=false",
+               "--usage_and_diagnostic_data.disable_analytics=true", "-de", dsn, "-do", ses,
+               f"--router.autorouter.max_passes={passes}", "-mt", str(threads)]
+        minutes = config.routing.freerouting_timeout_min
+        if minutes is not None:
+            cmd.append(f"--router.job_timeout={minutes // 60:02d}:{minutes % 60:02d}:00")
+        if not config.routing.freerouting_optimizer:
+            cmd.append("--router.optimizer.enabled=false")
+        return cmd
     return [config.routing.java, "-jar", jar, "-de", dsn, "-do", ses, "-mp", str(passes)]
 
 

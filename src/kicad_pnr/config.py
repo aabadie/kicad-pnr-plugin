@@ -36,6 +36,10 @@ class RoutingSettings:
     freerouting_jar: str = "~/.local/share/kicad-pnr/freerouting-2.6.0.jar"
     java: str = "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
     freerouting_passes: int = 100
+    # Stop Freerouting 2.x after this many minutes (None: no limit) and skip its optimiser: it then hands back its
+    # best board early and the repair stage finishes it (on the F7, its best result comes in its 2nd strategy).
+    freerouting_timeout_min: int | None = None
+    freerouting_optimizer: bool = True
     pathfinder_iterations: int = 60
 
 
@@ -136,6 +140,7 @@ ROUTING_KEYS: dict[str, Check] = {
     "grid_mm": _positive_number, "via_diameter_mm": _positive_number, "via_drill_mm": _positive_number,
     "autoroute_width": _widths, "widen": _boolean, "keep_unlocked_copper": _boolean, "freerouting_jar": _text,
     "java": _text, "freerouting_passes": _positive_int, "pathfinder_iterations": _positive_int,
+    "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean,
 }
 COMPLETE_KEYS: dict[str, Check] = {
     "netclasses": _texts, "nets": _texts, "isolation_mm": _positive_number, "isolation_exempt_footprints": _texts,

@@ -29,6 +29,16 @@ def test_command_line_disables_analytics(tiny_config):
     assert "-mp" in freerouting_command(old, "a.dsn", "a.ses", 3)
 
 
+def test_command_line_stops_freerouting_early_when_asked(tiny_config):
+    """A job timeout and no optimiser: Freerouting hands back its best board early and PathFinder finishes it."""
+    default = freerouting_command(tiny_config, "a.dsn", "a.ses", 3)
+    assert not [a for a in default if a.startswith("--router.job_timeout") or a.startswith("--router.optimizer")]
+    early = replace(tiny_config, routing=replace(tiny_config.routing, freerouting_timeout_min=30,
+                                                 freerouting_optimizer=False))
+    cmd = freerouting_command(early, "a.dsn", "a.ses", 3)
+    assert "--router.job_timeout=00:30:00" in cmd and "--router.optimizer.enabled=false" in cmd
+
+
 def test_dsn_protects_locked_copper_and_skips_complete_nets(tiny_board, tmp_path):
     dsn = str(tmp_path / "t.dsn")
     prepare_dsn(tiny_board, dsn, read_board(tiny_board), load_config(tiny_board))

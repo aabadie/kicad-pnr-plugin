@@ -37,3 +37,17 @@ def test_placement_enabled_is_refused_until_m3(tmp_path):
     (tmp_path / "b.pnr.toml").write_text("[placement]\nenabled = true\n")
     with pytest.raises(ConfigError, match="M3"):
         load_config(str(tmp_path / "b.kicad_pcb"))
+
+
+def test_freerouting_early_stop_keys(tmp_path):
+    import pytest
+
+    from kicad_pnr.config import ConfigError, load_config
+
+    toml = tmp_path / "b.pnr.toml"
+    toml.write_text("[routing]\nfreerouting_timeout_min = 25\nfreerouting_optimizer = false\n")
+    cfg = load_config(str(tmp_path / "b.kicad_pcb"), str(toml))
+    assert cfg.routing.freerouting_timeout_min == 25 and cfg.routing.freerouting_optimizer is False
+    toml.write_text("[routing]\nfreerouting_timeout_min = 0\n")
+    with pytest.raises(ConfigError):
+        load_config(str(tmp_path / "b.kicad_pcb"), str(toml))
