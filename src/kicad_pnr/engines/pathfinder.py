@@ -7,7 +7,10 @@ Negotiated congestion (McMurchie and Ebeling, 1995) on a two-layer grid inside o
    missing links; those with an item in the routing area are routed here.
 3. Every connection is routed by A* over (cell, layer, direction) through cells other nets already use if needed, at
    the cost (1 + history) x (1 + pressure x present use). After each pass the shared cells raise their history, the
-   pressure grows and the nets in conflict (and those passing close to a conflict) are routed again. A net occupies
+   pressure grows and every connection of the nets in conflict (and of those passing close to a conflict) is routed
+   again (routing.pathfinder_reroute = "net", the default); with "connection" (after CRoute, Vansteenkiste et al.
+   2016) only the connections whose own path uses a conflicting cell or passes close to a conflict are, the other
+   connections of their nets keeping their paths (faster passes, but more of them on an F7 window). A net occupies
    the cells within half its width plus half the clearance of its centre line, so nets that share no cell keep the
    clearance. An item of a plane net (a zone on an inner layer) that misses its connection drops a via into its
    plane where the via blocks nobody; no via ever stands on an SMD pad.
@@ -100,6 +103,9 @@ class PathfinderSettings:
     seed: int
     backend: str = "python"
     threads: int = 1
+    # "connection": a pass re-routes only the connections whose own path is in (or near) a conflict; "net": every
+    # connection of a net in (or near) a conflict (routing.pathfinder_reroute)
+    reroute: str = "net"
     # net name -> the only layer (0 F.Cu, 1 B.Cu) its tracks may use, without vias (routing.net_layers)
     net_layer: Mapping[str, int] = field(default_factory=dict)
 
@@ -120,6 +126,7 @@ def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> Pathfinder
                               isolation_nets=iso, isolation_mm=config.critical.isolation_mm,
                               iterations=config.routing.pathfinder_iterations, seed=seed,
                               backend=config.routing.pathfinder_backend, threads=config.routing.pathfinder_threads,
+                              reroute=config.routing.pathfinder_reroute,
                               net_layer={n: (0 if layer == "F.Cu" else 1) for n in model.net_class_of
                                          for pat, layer in config.routing.net_layers.items()
                                          if fnmatch.fnmatchcase(n, pat) and n not in complete})
@@ -628,7 +635,6 @@ class _Router:
             if ring.any():
                 passable, via_block = free_by_net[nc]
                 free_by_net[nc] = (passable, via_block | (ring & ~centre).ravel())
-        hole_disk = disk((via_drill + s.hole_gap_mm) / s.step_mm)
         srcs = [self.terminal(its[0], task_w[k][0], free_by_net[net_of_task[k]][0]) for k, its in enumerate(tasks)]
         dsts = [self.terminal(its[1], task_w[k][0], free_by_net[net_of_task[k]][0]) if len(its) == 2 else None
                 for k, its in enumerate(tasks)]
@@ -654,6 +660,28 @@ class _Router:
             hd = ndimage.distance_transform_edt(~(g | cu[0] | cu[1]).reshape(self.ny, self.nx)).ravel()
             goal_of[nc] = (g, hd, cu)
         order = sorted(range(len(tasks)), key=lambda k: 0 if dsts[k] is None else self.span(srcs[k], dsts[k]))
+        paths, stats = self.negotiate(srcs, dsts, net_of_task, task_w, free_by_net, goal_of, order)
+        for k in stats["first_unrouted"]:
+            self.log.append("pathfinder: no path: " + " -> ".join(self.describe(it) for it in tasks[k]))
+        for k in range(len(tasks)):
+            if paths[k] is None:
+                self.log.append("pathfinder: still unrouted: " + " -> ".join(self.describe(it) for it in tasks[k]))
+        self.write(tasks, paths, task_w)
+        return self.log
+
+    def negotiate(self, srcs: list[dict[int, np.ndarray]], dsts: list[dict[int, np.ndarray] | None],
+                  net_of_task: list[int], task_w: list[tuple[float, float]],
+                  free_by_net: Mapping[int, tuple[np.ndarray, np.ndarray]],
+                  goal_of: Mapping[int, tuple[np.ndarray, np.ndarray, list[np.ndarray]]],
+                  order: list[int]) -> tuple[list[list[tuple[int, int]] | None], dict[str, object]]:
+        """The negotiated-congestion passes over the connections (cell grid only, no board): their paths and the
+        statistics of the passes (passes, conflicting cells and nets at the end, connections routed in each pass,
+        connections without a path in the first pass)."""
+        s = self.s
+        n_tasks = len(net_of_task)
+        task_nets = set(net_of_task)
+        N = self.nx * self.ny
+        via_d, via_drill = s.via_diameter_mm, s.via_drill_mm
         widths = sorted({w for w, _ in task_w})
         net_w = {nc: task_w[net_of_task.index(nc)][0] for nc in task_nets}
         center = {nc: np.zeros((2, N), dtype=bool) for nc in task_nets}
@@ -661,10 +689,11 @@ class _Router:
         cnt_c = {w: np.zeros((2, N), dtype=np.int16) for w in widths}
         cnt_v = np.zeros(N, dtype=np.int16)
         hist = np.zeros((2, N), dtype=np.float64)
-        paths: list[list[tuple[int, int]] | None] = [None] * len(tasks)
+        paths: list[list[tuple[int, int]] | None] = [None] * n_tasks
         search = self.astar_rust if s.backend == "rust" else self.astar
         conflicts = self.conflicts_rust if s.backend == "rust" else self.conflicts
         hole_r = (via_drill + s.hole_gap_mm) / s.step_mm
+        hole_disk = disk(hole_r)
         parallel = s.backend == "rust" and s.threads > 1
         boxes: tuple[int | None, ...] = (60, 150, None)
 
@@ -715,13 +744,16 @@ class _Router:
                 vi_block = vi_block | (near_own & ~vias[nc])
             return passable, vi_block
 
-        task_box = [self.task_box(srcs[k], dsts[k], task_w[k], via_d) for k in range(len(tasks))]
+        task_box = [self.task_box(srcs[k], dsts[k], task_w[k], via_d) for k in range(n_tasks)]
         pfac = s.pf0
         to_route = list(order)
         bad: set[int] = set()
         n_conf = 0
         n_batches = 0
+        routed: list[list[int]] = []
+        first_unrouted: list[int] = []
         for it_no in range(s.iterations):
+            routed.append(list(to_route))
             if not parallel:
                 for k in to_route:
                     rip(k)
@@ -760,6 +792,7 @@ class _Router:
                                                       s.step_mm, s.threads)
             else:
                 confs = [conflicts(*a) for a in check]
+            conf_of: dict[int, tuple[np.ndarray, np.ndarray]] = {}
             for nc, (conf_t, conf_v) in zip(nets, confs):
                 hit_t = conf_t & center[nc]
                 hit_v = conf_v & vias[nc]
@@ -767,37 +800,56 @@ class _Router:
                 if n:
                     bad.add(nc)
                     n_conf += n
+                    conf_of[nc] = (hit_t, hit_v)
                     hist += s.hf * hit_t
                     hist += s.hf * hit_v[None, :]
                     hot |= hit_t[0] | hit_t[1] | hit_v
-            unrouted = [k for k in range(len(tasks)) if paths[k] is None]
+            unrouted = [k for k in range(n_tasks) if paths[k] is None]
             self.log.append(f"pathfinder: iteration {it_no}: conflicting cells {n_conf} in {len(bad)} nets, "
                             f"unrouted {len(unrouted)}, pfac {pfac:.2f}")
             if it_no == 0:
-                for k in unrouted:
-                    self.log.append("pathfinder: no path: " + " -> ".join(self.describe(it) for it in tasks[k]))
+                first_unrouted = unrouted
             if not bad and not unrouted:
                 break
             pfac = min(s.pf_max, pfac * s.pf_grow)
-            near: set[int] = set()
+            hot2 = np.zeros(N, dtype=bool)
             if hot.any():
                 hot2 = ndimage.binary_dilation(hot.reshape(self.ny, self.nx),
                                                structure=disk(s.neigh_mm / s.step_mm)).ravel()
+            if s.reroute == "connection":
+                to_route = [k for k in order if paths[k] is None
+                            or self.path_hits(paths[k], conf_of.get(net_of_task[k]), hot2)]
+            else:
                 near = {nc for nc in task_nets if bool(((center[nc][0] | center[nc][1]) & hot2).any())}
-            to_route = [k for k in order if net_of_task[k] in bad or net_of_task[k] in near or paths[k] is None]
+                to_route = [k for k in order if net_of_task[k] in bad or net_of_task[k] in near or paths[k] is None]
             random.Random(s.seed * 1000 + it_no).shuffle(to_route)
         if parallel:
-            self.log.append(f"pathfinder: {s.threads} threads, {n_batches} batches for "
-                            f"{sum(1 for ln in self.log if 'iteration' in ln)} passes")
+            self.log.append(f"pathfinder: {s.threads} threads, {n_batches} batches for {len(routed)} passes")
         if bad:
             self.log.append(f"pathfinder: not converged after {s.iterations} iterations: {n_conf} conflicting cells in "
                             f"{len(bad)} nets")
-        for k in range(len(tasks)):
-            if paths[k] is None:
-                self.log.append("pathfinder: still unrouted: " + " -> ".join(self.describe(it) for it in tasks[k]))
-        self.write(tasks, paths, task_w)
-        return self.log
+        stats: dict[str, object] = {"passes": len(routed), "conflicting_cells": n_conf, "conflicting_nets": len(bad),
+                                    "routed": routed, "first_unrouted": first_unrouted}
+        return paths, stats
 
+    def path_hits(self, path: list[tuple[int, int]], hits: tuple[np.ndarray, np.ndarray] | None,
+                  hot2: np.ndarray) -> bool:
+        """True when this path (one connection) uses a conflicting cell of its net (hits: the track and via cells in
+        conflict) or passes within the near-conflict distance (hot2) of a conflict."""
+        cells = np.array([c for c, _ in path], dtype=np.int64)
+        if hot2[cells].any():
+            return True
+        if hits is None:
+            return False
+        hit_t, hit_v = hits
+        for i, (c, L) in enumerate(path):
+            is_via = L == 2 or (i > 0 and path[i - 1][1] != L)
+            if is_via:
+                if hit_v[c] or hit_t[0][c] or hit_t[1][c]:
+                    return True
+            elif hit_t[L][c]:
+                return True
+        return False
     def occupation(self, nc: int, paths: list[list[tuple[int, int]] | None],
                    net_of_task: list[int]) -> tuple[np.ndarray, np.ndarray]:
         cen = np.zeros((2, self.nx * self.ny), dtype=bool)

@@ -49,6 +49,11 @@ class RoutingSettings:
     # Threads of the rust backend: above 1, the connections of one negotiation pass whose boxes do not overlap are
     # routed in parallel against the occupancy at the start of their batch.
     pathfinder_threads: int = 1
+    # "connection": each negotiation pass re-routes only the connections whose own path uses a conflicting cell (or
+    # passes near one) and keeps the other connections of their nets (CRoute, Vansteenkiste et al. 2016); "net":
+    # every connection of a net in or near a conflict (default: on an F7 window, "connection" took 48 passes
+    # instead of 37, in 72 s instead of 79 s).
+    pathfinder_reroute: str = "net"
 
 
 @dataclass(frozen=True)
@@ -145,6 +150,12 @@ def _backend(key: str, value: Any) -> str:
     return value
 
 
+def _reroute(key: str, value: Any) -> str:
+    if value not in ("net", "connection"):
+        raise ConfigError(f'{key}: expected "net" or "connection", got {value!r}')
+    return value
+
+
 def _near(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
     if not isinstance(value, list):
         raise ConfigError(f"{key}: expected an array of tables [[placement.near]], got {value!r}")
@@ -165,6 +176,7 @@ ROUTING_KEYS: dict[str, Check] = {
     "java": _text, "freerouting_passes": _positive_int, "pathfinder_iterations": _positive_int,
     "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean, "net_layers": _net_layers,
     "pathfinder_backend": _backend, "pathfinder_threads": _positive_int,
+    "pathfinder_reroute": _reroute,
 }
 COMPLETE_KEYS: dict[str, Check] = {
     "netclasses": _texts, "nets": _texts, "isolation_mm": _positive_number, "isolation_exempt_footprints": _texts,
