@@ -107,6 +107,17 @@ def _empty_pins(dsn_path: str, nets: frozenset[str]) -> int:
     return emptied
 
 
+# Added to every clearance of the DSN (micrometres): Freerouting works on a micrometre grid and can end 1 um short of a
+# rule (0.1489 mm against 0.15 mm on the F7, 2026-11-28); the KiCad DRC is the reference.
+DSN_CLEARANCE_MARGIN_UM: float = 5.0
+_CLEARANCE = re.compile(r"\(clearance ([0-9.]+)")
+
+
+def pad_dsn_clearances(text: str, margin_um: float) -> str:
+    """Every "(clearance N" of a DSN text with N + margin_um."""
+    return _CLEARANCE.sub(lambda m: f"(clearance {float(m.group(1)) + margin_um:g}", text)
+
+
 def prepare_dsn(board_path: str, dsn_path: str, model: BoardModel, config: PnrConfig) -> tuple[str, ...]:
     """Writes the DSN of board_path for Freerouting. The board itself is not changed: a copy next to the DSN gets the
     autoroute widths in its project file, the isolation keep-outs and the other preparations. Returns notes."""
@@ -128,7 +139,12 @@ def prepare_dsn(board_path: str, dsn_path: str, model: BoardModel, config: PnrCo
     notes = run_in_kicad(_prepare_in_kicad, src, os.path.abspath(dsn_path), config.routing.keep_unlocked_copper,
                          iso_nets, c.isolation_mm, c.isolation_exempt_footprints)
     emptied = _empty_pins(dsn_path, complete)
-    return notes + (f"DSN: {emptied} complete net(s) left out of the routing",)
+    with open(dsn_path, encoding="utf-8") as fh:
+        text = fh.read()
+    with open(dsn_path, "w", encoding="utf-8") as fh:
+        fh.write(pad_dsn_clearances(text, DSN_CLEARANCE_MARGIN_UM))
+    return notes + (f"DSN: {emptied} complete net(s) left out of the routing",
+                    f"DSN: clearances + {DSN_CLEARANCE_MARGIN_UM:g} um against Freerouting rounding")
 
 
 def _import_in_kicad(path: str, ses_path: str, via_sizes: dict[str, tuple[float, float]]) -> int:

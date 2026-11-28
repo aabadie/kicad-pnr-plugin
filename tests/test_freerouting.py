@@ -39,6 +39,19 @@ def test_command_line_stops_freerouting_early_when_asked(tiny_config):
     assert "--router.job_timeout=00:30:00" in cmd and "--router.optimizer.enabled=false" in cmd
 
 
+def test_dsn_clearances_get_a_safety_margin():
+    """Freerouting rounds to the micron and left 0.1489 mm against a 0.15 mm rule on the F7: every clearance of the
+    DSN grows by DSN_CLEARANCE_MARGIN_UM, the smd_smd ones included, and nothing else changes."""
+    from kicad_pnr.engines.freerouting import DSN_CLEARANCE_MARGIN_UM, pad_dsn_clearances
+
+    text = "(rule\n  (width 150)\n  (clearance 150)\n  (clearance 37.5 (type smd_smd))\n)\n(via V (clearance 200))"
+    out = pad_dsn_clearances(text, DSN_CLEARANCE_MARGIN_UM)
+    m = DSN_CLEARANCE_MARGIN_UM
+    assert f"(clearance {150 + m:g})" in out and f"(clearance {37.5 + m:g} (type smd_smd))" in out
+    assert f"(clearance {200 + m:g})" in out and "(width 150)" in out
+    assert DSN_CLEARANCE_MARGIN_UM > 0
+
+
 def test_dsn_protects_locked_copper_and_skips_complete_nets(tiny_board, tmp_path):
     dsn = str(tmp_path / "t.dsn")
     prepare_dsn(tiny_board, dsn, read_board(tiny_board), load_config(tiny_board))
