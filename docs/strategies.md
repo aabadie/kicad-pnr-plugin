@@ -56,3 +56,7 @@
   (against 37 passes / 79 s without tiles); both stay off by default.
 - Exact solver: two crossing connections needing a via on a 6 x 6 mm window: solution in 5 s (time limit);
   five tiny-board connections on a 22 x 19 mm window at 0.7 mm: optimal in 0.6 s.
+- Escape on the F7 input (tests/data/f7_run8, U10 KSZ9563, 0.4 mm QFN-64, margin 1 mm): 35 pins to escape (the
+  others are complete Ethernet pairs, unconnected or already routed), 30 escaped on a 28 x 28 grid of 0.4 mm with
+  2 vias, optimal in 79 s; not escaped: four +1V2 pins (plane on In2.Cu, no free via spot next to them) and one
+  GND pin. The escape copper alone adds no DRC error.

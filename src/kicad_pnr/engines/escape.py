@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from kicad_pnr.config import PnrConfig
-from kicad_pnr.engines.gridflow import (LAYERS, Commodity, Group, Shape, distance, free_masks, grid_over,
+from kicad_pnr.engines.gridflow import (LAYERS, Commodity, attach_nodes, Group, Shape, distance, free_masks, grid_over,
                                         keepout_masks, nearest_point, net_rules, shapes_of, solve, touches, via_mask)
 from kicad_pnr.model import Box, BoardModel, ChangeSet, PadInfo
 from kicad_pnr.stages.check import critical_nets
@@ -91,8 +91,11 @@ def _escape_part(model: BoardModel, config: PnrConfig, ref: str, shapes: list[Sh
     pitch0 = pad_pitch(pads)
     pitch = pitch0 / math.floor(pitch0 / need) if pitch0 and pitch0 >= need else need
     region = fp.courtyard.grow(config.escape.margin_mm)
-    anchor = min(pads, key=lambda p: (p.x, p.y))
-    grid = grid_over(region, pitch, anchor.x, anchor.y)
+    tall = [p for p in pads if p.box.height > p.box.width]
+    wide = [p for p in pads if p.box.width > p.box.height]
+    ax = min(tall or pads, key=lambda p: p.x).x
+    ay = min(wide or pads, key=lambda p: p.y).y
+    grid = grid_over(region, pitch, ax, ay)
     track_ok, via_free = keepout_masks(grid, model, 0.3)
     default = model.net_classes.get("Default")
     via_d = config.routing.via_diameter_mm or (default.via_diameter if default else 0.6)
@@ -119,13 +122,7 @@ def _escape_part(model: BoardModel, config: PnrConfig, ref: str, shapes: list[Sh
         plane = bool(planes.get(net, frozenset()) - {LAYERS[L] for L in layers})
         groups = []
         for p in ps:
-            s = _pad_shape(p)
-            d = distance(s, grid.xs, grid.ys)
-            attach = []
-            for L in s.layers:
-                for j, i in zip(*np.nonzero((d <= 0.75 * pitch) & allowed[L])):
-                    x, y = grid.xy(int(j), int(i))
-                    attach.append((L, int(j), int(i), *nearest_point(s, x, y)))
+            attach = attach_nodes(grid, allowed, _pad_shape(p), shapes, w / 2, clr, clr_of)
             groups.append(Group(attach, SLACK_COST))
             order.append(p)
             if plane and p.box.width >= via_d + 2 * clr and p.box.height >= via_d + 2 * clr:

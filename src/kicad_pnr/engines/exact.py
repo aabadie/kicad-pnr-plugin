@@ -14,7 +14,7 @@ import numpy as np
 
 from kicad_pnr.config import PnrConfig
 from kicad_pnr.engines.base import EngineResult, RouteJob
-from kicad_pnr.engines.gridflow import (Commodity, Group, Shape, free_masks, grid_over, keepout_masks, net_rules,
+from kicad_pnr.engines.gridflow import (Commodity, attach_nodes, Group, Shape, free_masks, grid_over, keepout_masks, net_rules,
                                         shape_box, shapes_of, solve, touches, via_mask, distance, nearest_point)
 from kicad_pnr.model import Box, BoardModel, ChangeSet
 from kicad_pnr.stages.check import critical_nets
@@ -86,19 +86,6 @@ def window_connections(model: BoardModel, config: PnrConfig, window: Box,
     return out
 
 
-def _attach(grid, allowed: np.ndarray, comp: list[Shape]) -> list[tuple[int, int, int, float, float]]:
-    """Allowed nodes within 0.75 pitch of the copper of a component, on its layers, with their nearest copper point."""
-    out = []
-    for s in comp:
-        d = distance(s, grid.xs, grid.ys)
-        for L in s.layers:
-            for j, i in zip(*np.nonzero((d <= 0.75 * grid.pitch) & allowed[L])):
-                x, y = grid.xy(int(j), int(i))
-                ax, ay = nearest_point(s, x, y)
-                out.append((L, int(j), int(i), ax, ay))
-    return out
-
-
 def exact_route(model: BoardModel, config: PnrConfig, window: Box, max_connections: int,
                 time_limit_s: float) -> ExactResult:
     """Joins the missing connections of a window; see the module docstring."""
@@ -135,8 +122,9 @@ def exact_route(model: BoardModel, config: PnrConfig, window: Box, max_connectio
         if layer is not None:
             allowed[1 if layer == "F.Cu" else 0] = False
             via_ok = np.zeros_like(via_ok)
-        comms.append(Commodity(net, w, allowed, via_ok, [Group(_attach(grid, allowed, a))],
-                               sink_nodes=_attach(grid, allowed, b)))
+        src = [n for sh in a for n in attach_nodes(grid, allowed, sh, shapes, w / 2, clr, clr_of)]
+        dst = [n for sh in b for n in attach_nodes(grid, allowed, sh, shapes, w / 2, clr, clr_of)]
+        comms.append(Commodity(net, w, allowed, via_ok, [Group(src)], sink_nodes=dst))
     clr_max = max(c for _, c in rules.values())
     t = time.monotonic()
     res = solve(grid, comms, via_d, via_drill, clr_max, 10.0 * pitch, time_limit_s)

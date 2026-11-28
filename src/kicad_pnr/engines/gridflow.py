@@ -193,6 +193,28 @@ def keepout_masks(grid: Grid, model: BoardModel, edge_mm: float) -> tuple[np.nda
     return tracks, vias
 
 
+def attach_nodes(grid: Grid, allowed: np.ndarray, s: Shape, shapes: Sequence[Shape], half: float, clr: float,
+                 clr_of: Mapping[str, float]) -> list[tuple[int, int, int, float, float]]:
+    """Allowed nodes within 0.75 pitch of the copper of s, on its layers, with the point of s their stub goes to.
+    A stub to a pad must be at 0 or 90 degrees, and every stub keeps the clearance to foreign copper."""
+    d = distance(s, grid.xs, grid.ys)
+    near = shape_box(s).grow(grid.pitch + half + 1.0)
+    foreign = [t for t in shapes if t.net != s.net and shape_box(t).intersects(near)]
+    out = []
+    for L in s.layers:
+        for j, i in zip(*np.nonzero((d <= 0.75 * grid.pitch) & allowed[L])):
+            x, y = grid.xy(int(j), int(i))
+            ax, ay = nearest_point(s, x, y)
+            if s.box is not None and abs(ax - x) > 1e-6 and abs(ay - y) > 1e-6:
+                continue
+            ts = np.linspace(0.0, 1.0, 6)
+            px, py = x + ts * (ax - x), y + ts * (ay - y)
+            if all(L not in t.layers or
+                   np.min(distance(t, px, py)) >= half + max(clr, clr_of.get(t.net, 0.0)) - 1e-6 for t in foreign):
+                out.append((L, int(j), int(i), ax, ay))
+    return out
+
+
 @dataclass
 class Group:
     """One unit of flow entering the grid at attach nodes (layer, j, i) with a stub from the node to `anchor`."""
