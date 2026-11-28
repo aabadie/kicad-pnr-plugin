@@ -41,6 +41,11 @@ class RoutingSettings:
     freerouting_timeout_min: int | None = None
     freerouting_optimizer: bool = True
     pathfinder_iterations: int = 60
+    # "python": the reference A*; "rust": the pfcore extension (build it with rust/build.sh).
+    pathfinder_backend: str = "python"
+    # Threads of the rust backend: above 1, the connections of one negotiation pass whose boxes do not overlap are
+    # routed in parallel against the occupancy at the start of their batch.
+    pathfinder_threads: int = 1
 
 
 @dataclass(frozen=True)
@@ -122,6 +127,12 @@ def _rotate(key: str, value: Any) -> str:
     return value
 
 
+def _backend(key: str, value: Any) -> str:
+    if value not in ("python", "rust"):
+        raise ConfigError(f'{key}: expected "python" or "rust", got {value!r}')
+    return value
+
+
 def _near(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
     if not isinstance(value, list):
         raise ConfigError(f"{key}: expected an array of tables [[placement.near]], got {value!r}")
@@ -141,6 +152,7 @@ ROUTING_KEYS: dict[str, Check] = {
     "autoroute_width": _widths, "widen": _boolean, "keep_unlocked_copper": _boolean, "freerouting_jar": _text,
     "java": _text, "freerouting_passes": _positive_int, "pathfinder_iterations": _positive_int,
     "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean,
+    "pathfinder_backend": _backend, "pathfinder_threads": _positive_int,
 }
 COMPLETE_KEYS: dict[str, Check] = {
     "netclasses": _texts, "nets": _texts, "isolation_mm": _positive_number, "isolation_exempt_footprints": _texts,
