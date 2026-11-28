@@ -13,8 +13,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from kicad_pnr.config import ConfigError, PlacementSettings
-from kicad_pnr.placement.geometry import (Rect, box_at, grow, inside, overlaps, pads_at, point_rect_distance,
-                                          segment_rect_distance)
+from kicad_pnr.placement.geometry import Rect, box_at, grow, inside, overlaps, pads_at, segment_rect_distance
 from kicad_pnr.placement.model import Obstacle, PlaceBoard, Pos
 
 # parts that do not anchor a block region: connectors, mounting holes, test points
@@ -295,7 +294,3 @@ def check_placement(board: PlaceBoard, rules: Rules, pos: Mapping[str, Pos]) -> 
         else:
             out.append(Violation("edge", ref, f"{ref}: {d:.2f} mm from the {side} edge (max {mx})"))
     return FitReport(tuple(out), MappingProxyType(met))
-
-
-def distance_to_rect(x: float, y: float, r: Rect) -> float:
-    return point_rect_distance(x, y, r)

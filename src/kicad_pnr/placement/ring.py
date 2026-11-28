@@ -7,7 +7,7 @@ on wire length, with the four rotations; the spots that keep its region and its 
 """
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable
 
 from kicad_pnr.placement.constraints import Near, Occupancy, Rules
 from kicad_pnr.placement.geometry import Rect, box_at, pads_at
@@ -167,7 +167,8 @@ def place_ring(board: PlaceBoard, rules: Rules, step: float = 0.5, snap: float =
 
 
 def _search(ref: str, tx: float, ty: float, board: PlaceBoard, rules: Rules, occ: Occupancy, step: float,
-            snap: float, score_of, near_ok) -> Pos | None:
+            snap: float, score_of: Callable[[float, float, float], float],
+            near_ok: Callable[[str, float, float, float], bool]) -> Pos | None:
     """The best free spot on rings around (tx, ty): first keeping the region and the near rule, then the near rule
     only, then the region only, then neither."""
     shape = board.parts[ref].shape
@@ -203,8 +204,3 @@ def _search(ref: str, tx: float, ty: float, board: PlaceBoard, rules: Rules, occ
         if best is not None:
             return best[1], best[2], best[3]
     return None
-
-
-def positions(board: PlaceBoard) -> Mapping[str, Pos]:
-    """The placement of the board as read."""
-    return {r: (p.x, p.y, p.rot) for r, p in board.parts.items()}
