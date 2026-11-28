@@ -86,3 +86,15 @@ def test_detailed_paths_stay_inside_their_corridors(backend: str):
 def test_a_connection_without_a_path_in_its_corridor_falls_back_to_the_window(backend: str):
     paths, stats = _negotiate(backend, "connection", "terminals")
     assert stats["fallbacks"] == [0] and paths[0] is not None and stats["conflicting_cells"] == 0
+
+
+@pytest.mark.parametrize("backend", backends)
+def test_passes_stop_at_the_deadline(backend: str):
+    import time
+
+    srcs, dsts, nets = [_t(5, 5)], [_t(30, 5)], [1]
+    free = {1: (np.ones((2, NX * NY), dtype=bool), np.zeros(NX * NY, dtype=bool))}
+    r = _router(backend, "net")
+    r.s = replace(r.s, deadline=time.monotonic() - 1.0)
+    paths, stats = r.negotiate(srcs, dsts, nets, [(0.2, 0.15)], free, {}, [0])
+    assert paths == [None] and stats["passes"] == 1 and any("no time left" in line for line in r.log)

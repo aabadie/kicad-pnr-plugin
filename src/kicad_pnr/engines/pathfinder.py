@@ -43,7 +43,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import ModuleType
 
 import numpy as np
@@ -131,6 +131,8 @@ class PathfinderSettings:
     split_allow_mm: float = 2.0
     split_points: tuple[Point, ...] | None = None
     reference_layer: Mapping[str, str] = field(default_factory=dict)
+    # time.monotonic() after which the passes stop and the paths found so far are written (None: no limit)
+    deadline: float | None = None
 
 
 def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> PathfinderSettings:
@@ -878,10 +880,19 @@ class _Router:
         n_batches = 0
         routed: list[list[int]] = []
         first_unrouted: list[int] = []
+        stopped = False
+
+        def out_of_time() -> bool:
+            nonlocal stopped
+            stopped = stopped or (s.deadline is not None and time.monotonic() > s.deadline)
+            return stopped
+
         for it_no in range(s.iterations):
             routed.append(list(to_route))
             if not parallel:
                 for k in to_route:
+                    if out_of_time():
+                        break
                     rip(k)
                     conf_t, conf_v = costs(k)
                     place(k, search_in(k, conf_t, conf_v))
@@ -889,6 +900,8 @@ class _Router:
                 batches = batches_of(to_route, net_of_task, task_box)
                 n_batches += len(batches)
                 for batch in batches:
+                    if out_of_time():
+                        break
                     conf = load_pfcore().conflicts_batch(
                         self.nx, self.ny, [self.conflict_job(*others_of(k)) for k in batch], s.step_mm, s.threads)
                     for k in batch:
@@ -933,6 +946,9 @@ class _Router:
             if it_no == 0:
                 first_unrouted = unrouted
             if not bad and not unrouted:
+                break
+            if stopped:
+                self.log.append(f"pathfinder: stopped in pass {it_no}: no time left in the budget")
                 break
             pfac = min(s.pf_max, pfac * s.pf_grow)
             hot2 = np.zeros(N, dtype=bool)
@@ -1356,6 +1372,8 @@ class PathfinderEngine:
             except PfcoreMissing as e:
                 return EngineResult(ChangeSet(), time.monotonic() - start, (), (f"pathfinder not run: {e}",))
         timeout = max(60.0, job.deadline - time.monotonic())
+        # the passes stop early enough to leave the child time to write the paths found so far
+        settings = replace(settings, deadline=job.deadline - min(300.0, 0.1 * timeout))
         log = run_in_kicad(_route_in_kicad, copy, (window.x0, window.y0, window.x1, window.y1), settings,
                            timeout_s=timeout)
         log_path = os.path.join(work, f"window{n}.log")
