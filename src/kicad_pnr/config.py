@@ -54,6 +54,13 @@ class RoutingSettings:
     # every connection of a net in or near a conflict (default: on an F7 window, "connection" took 48 passes
     # instead of 37, in 72 s instead of 79 s).
     pathfinder_reroute: str = "net"
+    # Global routing before the detailed passes: tiles of this side (mm, 0: off) for windows of more than
+    # pathfinder_global_min_mm x pathfinder_global_min_mm; the detailed A* of each connection stays in its corridor
+    # (its tiles grown by one tile), or the whole window if its corridor has no path or it stays in conflict. Off by
+    # default: on an F7 window (28 x 30 mm) with tiles of 2 mm it took 60 passes instead of 37 with
+    # pathfinder_reroute = "net", and 38 passes (68 s instead of 79 s) with "connection".
+    pathfinder_global_tile_mm: float = 0.0
+    pathfinder_global_min_mm: float = 20.0
 
 
 @dataclass(frozen=True)
@@ -90,6 +97,12 @@ def _is_number(value: Any) -> bool:
 def _positive_number(key: str, value: Any) -> float:
     if not _is_number(value) or value <= 0:
         raise ConfigError(f"{key}: expected a positive number, got {value!r}")
+    return float(value)
+
+
+def _nonnegative_number(key: str, value: Any) -> float:
+    if not _is_number(value) or value < 0:
+        raise ConfigError(f"{key}: expected a number >= 0, got {value!r}")
     return float(value)
 
 
@@ -176,7 +189,8 @@ ROUTING_KEYS: dict[str, Check] = {
     "java": _text, "freerouting_passes": _positive_int, "pathfinder_iterations": _positive_int,
     "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean, "net_layers": _net_layers,
     "pathfinder_backend": _backend, "pathfinder_threads": _positive_int,
-    "pathfinder_reroute": _reroute,
+    "pathfinder_reroute": _reroute, "pathfinder_global_tile_mm": _nonnegative_number,
+    "pathfinder_global_min_mm": _nonnegative_number,
 }
 COMPLETE_KEYS: dict[str, Check] = {
     "netclasses": _texts, "nets": _texts, "isolation_mm": _positive_number, "isolation_exempt_footprints": _texts,

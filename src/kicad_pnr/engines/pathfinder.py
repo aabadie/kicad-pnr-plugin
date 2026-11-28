@@ -14,6 +14,11 @@ Negotiated congestion (McMurchie and Ebeling, 1995) on a two-layer grid inside o
    the cells within half its width plus half the clearance of its centre line, so nets that share no cell keep the
    clearance. An item of a plane net (a zone on an inner layer) that misses its connection drops a via into its
    plane where the via blocks nobody; no via ever stands on an SMD pad.
+   In a window of more than routing.pathfinder_global_min_mm squared, a global routing step comes first
+   (pathfinder_global.py, tiles of routing.pathfinder_global_tile_mm, 0 disables it): every connection is routed on
+   the tiles with the same negotiated congestion, and its detailed A* then stays in its corridor, its tiles grown by
+   one tile; a connection without a path in its corridor, or still in conflict after CORRIDOR_PASSES passes, is
+   routed in the whole window from then on.
 4. Output: tracks at multiples of 45 degrees (grid steps merged), vias at the layer changes.
 
 The algorithm and its constants are those of the prototype; what was specific to the F7 is now in the settings: the
@@ -45,6 +50,7 @@ import numpy as np
 from scipy import ndimage
 
 from kicad_pnr.config import PnrConfig
+from kicad_pnr.engines import pathfinder_global as gl
 from kicad_pnr.engines.base import EngineResult, RouteJob
 from kicad_pnr.geometry import diff_models
 from kicad_pnr.kicad.files import copy_board
@@ -56,6 +62,9 @@ from kicad_pnr.stages.check import critical_nets
 
 DIRS: list[tuple[int, int]] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 Point = tuple[float, float]
+# A connection routed again in more passes than this leaves its global-routing corridor (the tile capacities miss
+# the congestion at the pins).
+CORRIDOR_PASSES = 4
 
 
 class PfcoreMissing(RuntimeError):
@@ -106,6 +115,10 @@ class PathfinderSettings:
     # "connection": a pass re-routes only the connections whose own path is in (or near) a conflict; "net": every
     # connection of a net in (or near) a conflict (routing.pathfinder_reroute)
     reroute: str = "net"
+    # global routing on tiles of this side before the detailed passes (0: never), for windows of more than
+    # global_min_mm x global_min_mm (routing.pathfinder_global_tile_mm, routing.pathfinder_global_min_mm)
+    global_tile_mm: float = 0.0
+    global_min_mm: float = 20.0
     # net name -> the only layer (0 F.Cu, 1 B.Cu) its tracks may use, without vias (routing.net_layers)
     net_layer: Mapping[str, int] = field(default_factory=dict)
 
@@ -127,6 +140,8 @@ def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> Pathfinder
                               iterations=config.routing.pathfinder_iterations, seed=seed,
                               backend=config.routing.pathfinder_backend, threads=config.routing.pathfinder_threads,
                               reroute=config.routing.pathfinder_reroute,
+                              global_tile_mm=config.routing.pathfinder_global_tile_mm,
+                              global_min_mm=config.routing.pathfinder_global_min_mm,
                               net_layer={n: (0 if layer == "F.Cu" else 1) for n in model.net_class_of
                                          for pat, layer in config.routing.net_layers.items()
                                          if fnmatch.fnmatchcase(n, pat) and n not in complete})
@@ -568,6 +583,9 @@ class _Router:
                 self.draw_item(smd, it, L, kind, via_d / 2 + 0.05)
         no_via_in_pad = (smd[0] | smd[1]).ravel()
         free_by_net: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        ref_w, ref_c = s.widths.get("Default", 0.15), self.class_clear.get("Default", 0.15)
+        ref_wc = min(set(task_w), key=lambda wc: (abs(wc[0] - ref_w) + abs(wc[1] - ref_c), wc))
+        common = np.ones((2, N), dtype=bool)
         for (w, c) in sorted(set(task_w)):
             base_tr = self.hard_masks(w / 2)
             base_vi = self.hard_masks(via_d / 2)
@@ -604,6 +622,8 @@ class _Router:
                             if z.GetDoNotAllowVias():
                                 self.poly(base_vi[L], z.Outline())
             base_v = (base_vi[0] | base_vi[1]).ravel()
+            if (w, c) == ref_wc:
+                common = np.stack([~(base_tr[L].ravel() | (cnt_tr[L] > 0)) for L in range(2)])
             for nc in task_nets:
                 if task_w[net_of_task.index(nc)] != (w, c):
                     continue
@@ -660,7 +680,14 @@ class _Router:
             hd = ndimage.distance_transform_edt(~(g | cu[0] | cu[1]).reshape(self.ny, self.nx)).ravel()
             goal_of[nc] = (g, hd, cu)
         order = sorted(range(len(tasks)), key=lambda k: 0 if dsts[k] is None else self.span(srcs[k], dsts[k]))
-        paths, stats = self.negotiate(srcs, dsts, net_of_task, task_w, free_by_net, goal_of, order)
+        x0, y0, x1, y1 = self.zone
+        corridors = None
+        if s.global_tile_mm > 0 and (x1 - x0) * (y1 - y0) > s.global_min_mm ** 2:
+            corridors = self.corridors(srcs, dsts, net_of_task, order, common, ref_w + ref_c)
+        paths, stats = self.negotiate(srcs, dsts, net_of_task, task_w, free_by_net, goal_of, order, corridors)
+        if corridors is not None:
+            self.log.append(f"pathfinder: corridors left: {len(stats['fallbacks'])} without a path in theirs, "
+                            f"{len(stats['released'])} still in conflict after {CORRIDOR_PASSES} passes")
         for k in stats["first_unrouted"]:
             self.log.append("pathfinder: no path: " + " -> ".join(self.describe(it) for it in tasks[k]))
         for k in range(len(tasks)):
@@ -673,10 +700,13 @@ class _Router:
                   net_of_task: list[int], task_w: list[tuple[float, float]],
                   free_by_net: Mapping[int, tuple[np.ndarray, np.ndarray]],
                   goal_of: Mapping[int, tuple[np.ndarray, np.ndarray, list[np.ndarray]]],
-                  order: list[int]) -> tuple[list[list[tuple[int, int]] | None], dict[str, object]]:
+                  order: list[int], corridors: list[np.ndarray | None] | None = None
+                  ) -> tuple[list[list[tuple[int, int]] | None], dict[str, object]]:
         """The negotiated-congestion passes over the connections (cell grid only, no board): their paths and the
         statistics of the passes (passes, conflicting cells and nets at the end, connections routed in each pass,
-        connections without a path in the first pass)."""
+        connections without a path in the first pass, connections that left their corridor). corridors[k]: the
+        only cells (both layers) connection k may use, None for the whole window; a connection with no path in its
+        corridor, or routed again in more than CORRIDOR_PASSES passes, is routed in the whole window from then on."""
         s = self.s
         n_tasks = len(net_of_task)
         task_nets = set(net_of_task)
@@ -696,6 +726,9 @@ class _Router:
         hole_disk = disk(hole_r)
         parallel = s.backend == "rust" and s.threads > 1
         boxes: tuple[int | None, ...] = (60, 150, None)
+        corridor = list(corridors) if corridors is not None else [None] * n_tasks
+        fallbacks: list[int] = []
+        released: list[int] = []
 
         def rip(k: int) -> None:
             """Removes connection k from the occupancy."""
@@ -736,6 +769,8 @@ class _Router:
             """Passable cells and via block of connection k, its own vias' holes kept apart."""
             nc = net_of_task[k]
             passable, vi_block = free_by_net[nc]
+            if corridor[k] is not None:
+                passable = passable & corridor[k][None, :]
             if vias[nc].any():
                 if s.backend == "rust":
                     near_own = load_pfcore().dilate_disk(self.nx, self.ny, vias[nc], hole_r)
@@ -743,6 +778,20 @@ class _Router:
                     near_own = ndimage.binary_dilation(vias[nc].reshape(self.ny, self.nx), structure=hole_disk).ravel()
                 vi_block = vi_block | (near_own & ~vias[nc])
             return passable, vi_block
+
+        def search_in(k: int, conf_t: np.ndarray, conf_v: np.ndarray) -> list[tuple[int, int]] | None:
+            """Path of connection k in its corridor (growing boxes), else in the whole window."""
+            plane = goal_of.get(net_of_task[k]) if dsts[k] is None else None
+            while True:
+                passable, vi_block = free(k)
+                for box in boxes:
+                    path = search(srcs[k], dsts[k], conf_t, conf_v, hist, pfac, passable, vi_block, box, plane)
+                    if path is not None:
+                        return path
+                if corridor[k] is None:
+                    return None
+                corridor[k] = None
+                fallbacks.append(k)
 
         task_box = [self.task_box(srcs[k], dsts[k], task_w[k], via_d) for k in range(n_tasks)]
         pfac = s.pf0
@@ -758,13 +807,7 @@ class _Router:
                 for k in to_route:
                     rip(k)
                     conf_t, conf_v = costs(k)
-                    passable, vi_block = free(k)
-                    plane = goal_of.get(net_of_task[k]) if dsts[k] is None else None
-                    for box in boxes:
-                        path = search(srcs[k], dsts[k], conf_t, conf_v, hist, pfac, passable, vi_block, box, plane)
-                        if path is not None:
-                            break
-                    place(k, path)
+                    place(k, search_in(k, conf_t, conf_v))
             else:
                 batches = batches_of(to_route, net_of_task, task_box)
                 n_batches += len(batches)
@@ -780,7 +823,9 @@ class _Router:
                         jobs.append(_job(srcs[k], dsts[k], conf_t, conf_v, passable, vi_block, plane))
                     found = load_pfcore().astar_batch(self.nx, self.ny, jobs, hist, float(pfac), s.bend, s.via_cost,
                                                       list(boxes), s.threads)
-                    for k, path in zip(batch, found):
+                    for k, path, (conf_t, conf_v) in zip(batch, found, conf):
+                        if path is None and corridor[k] is not None:
+                            path = search_in(k, conf_t, conf_v)
                         place(k, path)
             bad = set()
             n_conf = 0
@@ -822,6 +867,10 @@ class _Router:
             else:
                 near = {nc for nc in task_nets if bool(((center[nc][0] | center[nc][1]) & hot2).any())}
                 to_route = [k for k in order if net_of_task[k] in bad or net_of_task[k] in near or paths[k] is None]
+            for k in to_route:
+                if corridor[k] is not None and sum(k in r for r in routed) > CORRIDOR_PASSES:
+                    corridor[k] = None
+                    released.append(k)
             random.Random(s.seed * 1000 + it_no).shuffle(to_route)
         if parallel:
             self.log.append(f"pathfinder: {s.threads} threads, {n_batches} batches for {len(routed)} passes")
@@ -829,8 +878,31 @@ class _Router:
             self.log.append(f"pathfinder: not converged after {s.iterations} iterations: {n_conf} conflicting cells in "
                             f"{len(bad)} nets")
         stats: dict[str, object] = {"passes": len(routed), "conflicting_cells": n_conf, "conflicting_nets": len(bad),
-                                    "routed": routed, "first_unrouted": first_unrouted}
+                                    "routed": routed, "first_unrouted": first_unrouted,
+                                    "fallbacks": fallbacks, "released": released}
         return paths, stats
+
+    def corridors(self, srcs: list[dict[int, np.ndarray]], dsts: list[dict[int, np.ndarray] | None],
+                  net_of_task: list[int], order: list[int], common: np.ndarray,
+                  pitch_mm: float) -> list[np.ndarray | None]:
+        """Global routing on tiles (pathfinder_global): the corridor of every connection, None for a plane drop or
+        a connection without a tile path. common: the cells passable for the reference class, pitch_mm its track
+        width plus clearance."""
+        s = self.s
+        t = max(2, int(round(s.global_tile_mm / s.step_mm)))
+        g = gl.tile_capacities(common, self.nx, self.ny, t, s.step_mm, pitch_mm)
+        tiles = g.tx_n * g.ty_n
+
+        def nodes(cells: dict[int, np.ndarray]) -> list[int]:
+            return sorted({L * tiles + g.tile_of(int(c)) for L, cs in cells.items() for c in cs})
+
+        terms: list[tuple[list[int], list[int]] | None] = [
+            None if dst is None else (nodes(src), nodes(dst)) for src, dst in zip(srcs, dsts)]
+        tpaths, st = gl.global_route(g, terms, net_of_task, order, s.via_cost / t, s.pf0, s.pf_grow, s.hf,
+                                     s.iterations)
+        self.log.append(f"pathfinder: global routing on {g.tx_n} x {g.ty_n} tiles of {t} cells: {st['passes']} "
+                        f"passes, overflow {st['overflow']}")
+        return [None if tp is None else gl.corridor(g, tp) for tp in tpaths]
 
     def path_hits(self, path: list[tuple[int, int]], hits: tuple[np.ndarray, np.ndarray] | None,
                   hot2: np.ndarray) -> bool:

@@ -24,15 +24,27 @@ def _t(i: int, j: int) -> dict[int, np.ndarray]:
     return {0: np.array([j * NX + i], dtype=np.int64)}
 
 
-def _negotiate(backend: str, reroute: str) -> tuple[list[Path | None], dict[str, object]]:
-    """Net 1: connection 0 far from everything, connection 1 crossing connection 2 of net 2."""
+def _negotiate(backend: str, reroute: str, corridors: str | None = None
+               ) -> tuple[list[Path | None], dict[str, object]]:
+    """Net 1: connection 0 far from everything, connection 1 crossing connection 2 of net 2. corridors "global":
+    from the global routing on tiles of 2 mm; "terminals": connection 0 may use only its terminal cells."""
     srcs = [_t(5, 5), _t(5, 30), _t(40, 15)]
     dsts = [_t(30, 5), _t(75, 30), _t(40, 45)]
     nets = [1, 1, 2]
     free = {nc: (np.ones((2, NX * NY), dtype=bool), np.zeros(NX * NY, dtype=bool)) for nc in (1, 2)}
     r = _router(backend, reroute)
     order = sorted(range(3), key=lambda k: r.span(srcs[k], dsts[k]))
-    return r.negotiate(srcs, dsts, nets, [(0.2, 0.15)] * 3, free, {}, order)
+    cor: list[np.ndarray | None] | None = None
+    if corridors == "global":
+        r.s = replace(r.s, global_tile_mm=2.0)
+        cor = r.corridors(srcs, dsts, nets, order, np.ones((2, NX * NY), dtype=bool), 0.35)
+    elif corridors == "terminals":
+        only = np.zeros(NX * NY, dtype=bool)
+        only[[int(srcs[0][0][0]), int(dsts[0][0][0])]] = True
+        cor = [only, None, None]
+    paths, stats = r.negotiate(srcs, dsts, nets, [(0.2, 0.15)] * 3, free, {}, order, cor)
+    stats["corridors"] = cor
+    return paths, stats
 
 
 backends = ["python"] + (["rust"] if pf.pfcore_available() else [])
@@ -56,4 +68,21 @@ def test_net_mode_reroutes_every_connection_of_a_net_in_conflict(backend: str):
 @pytest.mark.skipif(not pf.pfcore_available(), reason="pfcore not built: run rust/build.sh")
 @pytest.mark.parametrize("reroute", ["net", "connection"])
 def test_rust_negotiation_gives_the_python_paths(reroute: str):
-    assert _negotiate("rust", reroute) == _negotiate("python", reroute)
+    rs, py = _negotiate("rust", reroute), _negotiate("python", reroute)
+    assert rs[0] == py[0] and rs[1]["routed"] == py[1]["routed"]
+
+
+@pytest.mark.parametrize("backend", backends)
+def test_detailed_paths_stay_inside_their_corridors(backend: str):
+    paths, stats = _negotiate(backend, "connection", "global")
+    cor = stats["corridors"]
+    assert stats["conflicting_cells"] == 0 and not stats["fallbacks"]
+    assert not cor[0].all()
+    for p, c in zip(paths, cor):
+        assert p is not None and all(c[cell] for cell, _ in p)
+
+
+@pytest.mark.parametrize("backend", backends)
+def test_a_connection_without_a_path_in_its_corridor_falls_back_to_the_window(backend: str):
+    paths, stats = _negotiate(backend, "connection", "terminals")
+    assert stats["fallbacks"] == [0] and paths[0] is not None and stats["conflicting_cells"] == 0

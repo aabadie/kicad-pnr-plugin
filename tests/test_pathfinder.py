@@ -31,6 +31,21 @@ def test_routes_tiny_whole_board(tiny_job, tmp_path):
     assert off45_tracks(read_board(out)) == []
 
 
+@pytest.mark.parametrize("reroute", ["net", "connection"])
+def test_routes_tiny_clean_with_the_global_step_forced_on(tiny_job, tmp_path, reroute):
+    routing = replace(tiny_job.config.routing, pathfinder_global_tile_mm=2.0, pathfinder_global_min_mm=0.0,
+                      pathfinder_reroute=reroute)
+    res = PathfinderEngine().route(replace(tiny_job, config=replace(tiny_job.config, routing=routing)))
+    log = open(res.log_paths[0], encoding="utf-8").read()
+    assert "global routing on" in log
+    out = str(tmp_path / "pf.kicad_pcb")
+    apply_changes(tiny_job.board_path, out, res.changes)
+    fill_zones(out)
+    r = run_drc(out, str(tmp_path / "drc.json"))
+    assert r.errors == () and r.unconnected == ()
+    assert off45_tracks(read_board(out)) == []
+
+
 def test_pathfinder_keeps_a_restricted_net_on_its_layer(tiny_job):
     from helpers import add_locked_wall
     from kicad_pnr.kicad.read import read_board
