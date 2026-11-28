@@ -42,7 +42,7 @@ key (for example `routing.grid`), and the run stops with exit code 2.
 | `split_allow_mm` | number >= 0 | 2.0 | Crossings within this distance of an allowed crossing point cost nothing extra. |
 | `split_crossings` | list of [x, y] (board mm) | none | Allowed crossing points; when absent, the stitching capacitors are found on the board (two pads on two plane nets of the reference layer, each over copper of its own net). |
 | `reference_layer` | table "F.Cu" / "B.Cu" = layer name | nearest inner layer with copper zones | Reference plane of each routed layer (on a 4-layer board F.Cu over In1.Cu, B.Cu over In2.Cu). |
-| `split_reroute` | bool | false | After the bulk router, the unlocked copper of the split-aware nets that cross a split away from every allowed crossing is removed, so that the repair stage routes them again, split-aware (Freerouting does not see the planes). |
+| `split_reroute` | bool | false | After the repair stage, the unlocked copper of the split-aware nets that cross a split away from every allowed crossing is removed and the repair engines route them again, split-aware, with the same rules (isolation included). Kept only when the DRC finds no more errors and no more unconnected items than before; otherwise the board before is kept. Freerouting does not see the planes. |
 
 `kicad-pnr review BOARD [--nets PATTERNS] [--fill]` lists the split crossings and voids of the split-aware nets of a
 routed board (each track sampled every 0.25 mm; a void shorter than 0.75 mm is an antipad), with the crossings near an

@@ -39,7 +39,8 @@
   cell it enters (same sum in the python and rust backends), or may not enter them with "forbid"; it then detours to
   a stitching capacitor or changes layer. The global tile step adds `split_cost` per tile step between two tiles of
   different dominant reference nets with no allowed cell in either. Freerouting does not see it: with
-  `split_reroute`, the aware nets it routed across a split away from a capacitor are ripped before the repair stage.
+  `split_reroute` (after the repair stage), the aware nets routed across a split away from a capacitor are ripped and
+  routed again by the repair engines; the result is kept only if the DRC is not worse (errors and unconnected items).
   Limits: vias of the aware nets (layer changes of the return current) are not costed; with "forbid" a connection
   whose pads sit on two islands with no allowed crossing is left unrouted.
 - **exact** (repair strategy or engine): 0/1 multi-commodity flow on a coarse grid (pitch at least the width plus
