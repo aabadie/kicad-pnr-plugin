@@ -15,9 +15,18 @@ Negotiated congestion (McMurchie and Ebeling, 1995) on a two-layer grid inside o
 
 The algorithm and its constants are those of the prototype; what was specific to the F7 is now in the settings: the
 routing width of each net class, the isolation nets and distance, the fixed (complete) nets and the seed.
+
+Backends (routing.pathfinder_backend): "python" runs the A* below; "rust" runs the same A* in the pfcore extension
+(rust/pfcore, built by rust/build.sh), which returns the very same paths. With the rust backend and
+routing.pathfinder_threads above 1, the connections of one pass are cut, in their seeded order, into batches of
+connections of different nets whose terminal boxes (grown by the routing width and clearance) do not overlap; the
+connections of a batch are routed in parallel against the occupancy at the start of the batch, then merged in order.
+The result depends only on the seed, not on the thread count; it can differ from the sequential one (on three F7
+repair windows it did not). The clearance check at the end of each pass runs on the same threads.
 """
 import fnmatch
 import heapq
+import importlib
 import json
 import math
 import os
@@ -27,6 +36,7 @@ import tempfile
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import ModuleType
 
 import numpy as np
 from scipy import ndimage
@@ -43,6 +53,27 @@ from kicad_pnr.stages.check import critical_nets
 
 DIRS: list[tuple[int, int]] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 Point = tuple[float, float]
+
+
+class PfcoreMissing(RuntimeError):
+    """The rust backend is selected but the pfcore extension is not built."""
+
+
+def load_pfcore() -> ModuleType:
+    """The pfcore extension module (kicad_pnr/engines/pfcore.abi3.so), or PfcoreMissing."""
+    try:
+        return importlib.import_module("kicad_pnr.engines.pfcore")
+    except ImportError as e:
+        raise PfcoreMissing("routing.pathfinder_backend is \"rust\" but the pfcore extension is missing: build it "
+                            "with rust/build.sh (needs cargo), or set pathfinder_backend = \"python\"") from e
+
+
+def pfcore_available() -> bool:
+    try:
+        load_pfcore()
+    except PfcoreMissing:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -67,6 +98,8 @@ class PathfinderSettings:
     isolation_mm: float | None
     iterations: int
     seed: int
+    backend: str = "python"
+    threads: int = 1
 
 
 def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> PathfinderSettings:
@@ -83,7 +116,8 @@ def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> Pathfinder
                               hole_gap_mm=0.26, via_cost=15.0, bend=0.4, pf0=0.5, pf_grow=1.3, hf=0.5, pf_max=1000.0,
                               neigh_mm=0.5, delta_mm=0.03, delta_hard_mm=0.02, widths=widths, fixed_nets=complete,
                               isolation_nets=iso, isolation_mm=config.critical.isolation_mm,
-                              iterations=config.routing.pathfinder_iterations, seed=seed)
+                              iterations=config.routing.pathfinder_iterations, seed=seed,
+                              backend=config.routing.pathfinder_backend, threads=config.routing.pathfinder_threads)
 
 
 def neck_width(route_width: float, pad_narrow_sides: Iterable[float], min_width: float) -> float:
@@ -619,45 +653,105 @@ class _Router:
         cnt_v = np.zeros(N, dtype=np.int16)
         hist = np.zeros((2, N), dtype=np.float64)
         paths: list[list[tuple[int, int]] | None] = [None] * len(tasks)
+        search = self.astar_rust if s.backend == "rust" else self.astar
+        conflicts = self.conflicts_rust if s.backend == "rust" else self.conflicts
+        hole_r = (via_drill + s.hole_gap_mm) / s.step_mm
+        parallel = s.backend == "rust" and s.threads > 1
+        boxes: tuple[int | None, ...] = (60, 150, None)
+
+        def rip(k: int) -> None:
+            """Removes connection k from the occupancy."""
+            nonlocal cnt_v
+            nc = net_of_task[k]
+            wn = net_w[nc]
+            cnt_c[wn] -= center[nc]
+            cnt_v -= vias[nc]
+            paths[k] = None
+            center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
+            cnt_c[wn] += center[nc]
+            cnt_v += vias[nc]
+
+        def place(k: int, path: list[tuple[int, int]] | None) -> None:
+            """Adds the new path of connection k to the occupancy."""
+            nonlocal cnt_v
+            nc = net_of_task[k]
+            wn = net_w[nc]
+            paths[k] = path
+            cnt_c[wn] -= center[nc]
+            cnt_v -= vias[nc]
+            center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
+            cnt_c[wn] += center[nc]
+            cnt_v += vias[nc]
+
+        def others_of(k: int) -> tuple[dict[float, np.ndarray], np.ndarray, float, float]:
+            """The other nets' copper (per width) and vias seen by connection k, with its width and clearance."""
+            nc = net_of_task[k]
+            wn = net_w[nc]
+            w, c = task_w[k]
+            return {wo: (cnt_c[wo] - (center[nc] if wo == wn else 0)) for wo in widths}, cnt_v - vias[nc], w, c
+
+        def costs(k: int) -> tuple[np.ndarray, np.ndarray]:
+            """Cells too close to the other nets' copper, for a track and for a via of connection k."""
+            return conflicts(*others_of(k))
+
+        def free(k: int) -> tuple[np.ndarray, np.ndarray]:
+            """Passable cells and via block of connection k, its own vias' holes kept apart."""
+            nc = net_of_task[k]
+            passable, vi_block = free_by_net[nc]
+            if vias[nc].any():
+                if s.backend == "rust":
+                    near_own = load_pfcore().dilate_disk(self.nx, self.ny, vias[nc], hole_r)
+                else:
+                    near_own = ndimage.binary_dilation(vias[nc].reshape(self.ny, self.nx), structure=hole_disk).ravel()
+                vi_block = vi_block | (near_own & ~vias[nc])
+            return passable, vi_block
+
+        task_box = [self.task_box(srcs[k], dsts[k], task_w[k], via_d) for k in range(len(tasks))]
         pfac = s.pf0
         to_route = list(order)
         bad: set[int] = set()
         n_conf = 0
+        n_batches = 0
         for it_no in range(s.iterations):
-            for k in to_route:
-                nc = net_of_task[k]
-                wn = net_w[nc]
-                cnt_c[wn] -= center[nc]
-                cnt_v -= vias[nc]
-                paths[k] = None
-                center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
-                cnt_c[wn] += center[nc]
-                cnt_v += vias[nc]
-                w, c = task_w[k]
-                others = {wo: (cnt_c[wo] - (center[nc] if wo == wn else 0)) for wo in widths}
-                conf_t, conf_v = self.conflicts(others, cnt_v - vias[nc], w, c)
-                passable, vi_block = free_by_net[nc]
-                if vias[nc].any():
-                    near_own = ndimage.binary_dilation(vias[nc].reshape(self.ny, self.nx), structure=hole_disk)
-                    vi_block = vi_block | (near_own.ravel() & ~vias[nc])
-                plane = goal_of.get(nc) if dsts[k] is None else None
-                for box in (60, 150, None):
-                    paths[k] = self.astar(srcs[k], dsts[k], conf_t, conf_v, hist, pfac, passable, vi_block, box, plane)
-                    if paths[k] is not None:
-                        break
-                cnt_c[wn] -= center[nc]
-                cnt_v -= vias[nc]
-                center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
-                cnt_c[wn] += center[nc]
-                cnt_v += vias[nc]
+            if not parallel:
+                for k in to_route:
+                    rip(k)
+                    conf_t, conf_v = costs(k)
+                    passable, vi_block = free(k)
+                    plane = goal_of.get(net_of_task[k]) if dsts[k] is None else None
+                    for box in boxes:
+                        path = search(srcs[k], dsts[k], conf_t, conf_v, hist, pfac, passable, vi_block, box, plane)
+                        if path is not None:
+                            break
+                    place(k, path)
+            else:
+                batches = batches_of(to_route, net_of_task, task_box)
+                n_batches += len(batches)
+                for batch in batches:
+                    conf = load_pfcore().conflicts_batch(
+                        self.nx, self.ny, [self.conflict_job(*others_of(k)) for k in batch], s.step_mm, s.threads)
+                    for k in batch:
+                        rip(k)
+                    jobs = []
+                    for k, (conf_t, conf_v) in zip(batch, conf):
+                        passable, vi_block = free(k)
+                        plane = goal_of.get(net_of_task[k]) if dsts[k] is None else None
+                        jobs.append(_job(srcs[k], dsts[k], conf_t, conf_v, passable, vi_block, plane))
+                    found = load_pfcore().astar_batch(self.nx, self.ny, jobs, hist, float(pfac), s.bend, s.via_cost,
+                                                      list(boxes), s.threads)
+                    for k, path in zip(batch, found):
+                        place(k, path)
             bad = set()
             n_conf = 0
             hot = np.zeros(N, dtype=bool)
-            for nc in task_nets:
-                wn = net_w[nc]
-                w, c = task_w[net_of_task.index(nc)]
-                others = {wo: (cnt_c[wo] - (center[nc] if wo == wn else 0)) for wo in widths}
-                conf_t, conf_v = self.conflicts(others, cnt_v - vias[nc], w, c)
+            nets = list(task_nets)
+            check = [others_of(net_of_task.index(nc)) for nc in nets]
+            if s.backend == "rust":
+                confs = load_pfcore().conflicts_batch(self.nx, self.ny, [self.conflict_job(*a) for a in check],
+                                                      s.step_mm, s.threads)
+            else:
+                confs = [conflicts(*a) for a in check]
+            for nc, (conf_t, conf_v) in zip(nets, confs):
                 hit_t = conf_t & center[nc]
                 hit_v = conf_v & vias[nc]
                 n = int(hit_t.sum() + hit_v.sum())
@@ -683,6 +777,9 @@ class _Router:
                 near = {nc for nc in task_nets if bool(((center[nc][0] | center[nc][1]) & hot2).any())}
             to_route = [k for k in order if net_of_task[k] in bad or net_of_task[k] in near or paths[k] is None]
             random.Random(s.seed * 1000 + it_no).shuffle(to_route)
+        if parallel:
+            self.log.append(f"pathfinder: {s.threads} threads, {n_batches} batches for "
+                            f"{sum(1 for ln in self.log if 'iteration' in ln)} passes")
         if bad:
             self.log.append(f"pathfinder: not converged after {s.iterations} iterations: {n_conf} conflicting cells in "
                             f"{len(bad)} nets")
@@ -733,6 +830,28 @@ class _Router:
             conf_t |= (d_v < w / 2 + via_d / 2 + c + delta)[None, :]
             conf_v |= d_v < via_d + c + delta
         return conf_t, conf_v
+
+    def task_box(self, src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, wc: tuple[float, float],
+                 via_d: float) -> tuple[int, int, int, int]:
+        """Cell box (i0, j0, i1, j1) of the terminals of a connection, grown by its half width (or half a via),
+        its clearance and the via diameter: two connections whose boxes do not overlap can be routed in parallel."""
+        cells = np.concatenate([v for v in list(src.values()) + list((dst or {}).values())])
+        i, j = cells % self.nx, cells // self.nx
+        g = int(math.ceil((max(wc[0], via_d) / 2 + wc[1] + via_d) / self.s.step_mm))
+        return int(i.min()) - g, int(j.min()) - g, int(i.max()) + g, int(j.max()) + g
+
+    def conflicts_rust(self, others: dict[float, np.ndarray], ov: np.ndarray, w: float,
+                       c: float) -> tuple[np.ndarray, np.ndarray]:
+        """conflicts() in the pfcore extension: same thresholds, same cells."""
+        return load_pfcore().conflicts(self.nx, self.ny, *self.conflict_job(others, ov, w, c), self.s.step_mm)
+
+    def conflict_job(self, others: dict[float, np.ndarray], ov: np.ndarray, w: float,
+                     c: float) -> tuple[list[tuple[np.ndarray, float, float]], np.ndarray, float, float]:
+        """The arguments of pfcore.conflicts, with the thresholds of conflicts() computed the same way."""
+        delta, via_d = self.s.delta_mm, self.s.via_diameter_mm
+        occ = [(np.ascontiguousarray(oc, dtype=np.int16), w / 2 + wo / 2 + c + delta, via_d / 2 + wo / 2 + c + delta)
+               for wo, oc in others.items()]
+        return occ, np.ascontiguousarray(ov, dtype=np.int16), w / 2 + via_d / 2 + c + delta, via_d + c + delta
 
     def span(self, s: dict[int, np.ndarray], d: dict[int, np.ndarray]) -> float:
         a = next(iter(s.values()))[0] if s else 0
@@ -859,6 +978,17 @@ class _Router:
         out.reverse()
         return [((c // lw + by0) * nx + c % lw + bx0, L) for (c, L, d) in out]
 
+    def astar_rust(self, src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, conf_t: np.ndarray,
+                   conf_v: np.ndarray, hist: np.ndarray, pfac: float, passable0: np.ndarray, via_block: np.ndarray,
+                   box: int | None = None,
+                   plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None = None) -> list[tuple[int, int]] | None:
+        """astar() in the pfcore extension: same arguments, same path."""
+        sc, sl = _terminal_arrays(src)
+        dc, dl = _terminal_arrays(dst) if dst is not None else (None, None)
+        pg, hd, cu = _plane_arrays(plane) if dst is None else (None, None, None)
+        return load_pfcore().astar(self.nx, self.ny, sc, sl, dc, dl, _c(conf_t), _c(conf_v), _c(hist), float(pfac),
+                                   _c(passable0), _c(via_block), self.s.bend, self.s.via_cost, box, pg, hd, cu)
+
     # ---------------------------------------------------------------- step 4: copper
     def add_via(self, net: object, x: float, y: float, placed: list[tuple[int, float, float]]) -> None:
         pcbnew, fm = self.pcbnew, self.pcbnew.FromMM
@@ -925,6 +1055,58 @@ class _Router:
         self.log.append(f"pathfinder: connections written {done} of {len(tasks)}")
 
 
+def batches_of(order: list[int], net_of_task: list[int],
+               boxes: list[tuple[int, int, int, int]]) -> list[list[int]]:
+    """Cuts the connections of one pass, in their order, into batches that can be routed in parallel: a connection
+    goes into the batch after the last one holding a connection of the same net or with an overlapping box, so that
+    two dependent connections keep their order. Deterministic: depends only on the order and the boxes."""
+    batches: list[list[int]] = []
+    where: list[tuple[int, int]] = []
+    for k in order:
+        b0 = 0
+        x0, y0, x1, y1 = boxes[k]
+        for q, bq in where:
+            u0, v0, u1, v1 = boxes[q]
+            if net_of_task[q] == net_of_task[k] or (x0 <= u1 and u0 <= x1 and y0 <= v1 and v0 <= y1):
+                b0 = max(b0, bq + 1)
+        if b0 == len(batches):
+            batches.append([])
+        batches[b0].append(k)
+        where.append((k, b0))
+    return batches
+
+
+def _job(src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, conf_t: np.ndarray, conf_v: np.ndarray,
+         passable: np.ndarray, via_block: np.ndarray,
+         plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None) -> tuple[object, ...]:
+    """One search of pfcore.astar_batch."""
+    sc, sl = _terminal_arrays(src)
+    dc, dl = _terminal_arrays(dst) if dst is not None else (None, None)
+    pg, hd, cu = _plane_arrays(plane) if dst is None else (None, None, None)
+    return (sc, sl, dc, dl, _c(conf_t), _c(conf_v), _c(passable), _c(via_block), pg, hd, cu)
+
+
+def _c(a: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(a)
+
+
+def _terminal_arrays(cells: dict[int, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """(cells, layers) of a terminal dict {layer: cells}, in the dict's order."""
+    c = [np.asarray(v, dtype=np.int64) for v in cells.values()]
+    l = [np.full(len(v), L, dtype=np.int64) for L, v in zip(cells, c)]
+    if not c:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+    return np.concatenate(c), np.concatenate(l)
+
+
+def _plane_arrays(plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None
+                  ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    if plane is None:
+        return None, None, None
+    pg, hd, cu = plane
+    return _c(pg), np.ascontiguousarray(hd, dtype=np.float64), np.ascontiguousarray(np.stack(cu))
+
+
 def _route_in_kicad(path: str, zone: tuple[float, float, float, float], settings: PathfinderSettings) -> list[str]:
     return _Router(path, zone, settings).run()
 
@@ -943,6 +1125,11 @@ class PathfinderEngine:
         copy = os.path.join(work, f"window{n}.kicad_pcb")
         copy_board(job.board_path, copy)
         settings = settings_from(job.model, job.config, job.seed)
+        if settings.backend == "rust":
+            try:
+                load_pfcore()
+            except PfcoreMissing as e:
+                return EngineResult(ChangeSet(), time.monotonic() - start, (), (f"pathfinder not run: {e}",))
         timeout = max(60.0, job.deadline - time.monotonic())
         log = run_in_kicad(_route_in_kicad, copy, (window.x0, window.y0, window.x1, window.y1), settings,
                            timeout_s=timeout)

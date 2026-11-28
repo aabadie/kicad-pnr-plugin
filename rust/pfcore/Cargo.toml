@@ -1,0 +1,20 @@
+[package]
+name = "pfcore"
+version = "0.1.0"
+edition = "2021"
+description = "Hot core of the kicad-pnr PathFinder router: A* over (cell, layer, direction)"
+publish = false
+
+[lib]
+name = "pfcore"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["extension-module", "abi3-py311"] }
+numpy = "0.27"
+rayon = "1.11"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
