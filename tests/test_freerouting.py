@@ -52,6 +52,20 @@ def test_dsn_clearances_get_a_safety_margin():
     assert DSN_CLEARANCE_MARGIN_UM > 0
 
 
+def test_a_via_without_annular_ring_keeps_its_routed_diameter(tiny_board, tmp_path):
+    """Freerouting 2.6 routes small vias on wide-class nets; the SES import then gives them the class drill (annular 0).
+    Growing them to the class diameter broke clearances on the F7 (2026-11-28): the drill is narrowed instead, to the
+    board minimum annular width, so the via keeps the diameter Freerouting checked."""
+    from helpers import with_changes
+    from kicad_pnr.engines.freerouting import fix_via_annular
+    from kicad_pnr.model import NewVia
+
+    p = with_changes(tiny_board, tmp_path, vias=[NewVia("VCC", 120.0, 120.0, 0.5, 0.5)])
+    assert fix_via_annular(p, {"VCC": (1.0, 0.5)}) == 1
+    v = [v for v in read_board(p).vias if v.net == "VCC" and not v.locked]
+    assert len(v) == 1 and v[0].diameter == pytest.approx(0.5) and v[0].drill == pytest.approx(0.3)
+
+
 def test_dsn_protects_locked_copper_and_skips_complete_nets(tiny_board, tmp_path):
     dsn = str(tmp_path / "t.dsn")
     prepare_dsn(tiny_board, dsn, read_board(tiny_board), load_config(tiny_board))

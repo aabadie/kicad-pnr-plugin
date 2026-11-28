@@ -147,31 +147,65 @@ def prepare_dsn(board_path: str, dsn_path: str, model: BoardModel, config: PnrCo
                     f"DSN: clearances + {DSN_CLEARANCE_MARGIN_UM:g} um against Freerouting rounding")
 
 
+def _fix_annular(board: object, via_sizes: dict[str, tuple[float, float]]) -> int:
+    """Every via with an annular width below the board minimum keeps its routed diameter and gets the widest drill
+    that leaves the minimum annular width; only when that drill would be below the board minimum drill does it take its
+    net class via size. Freerouting 2.6 routes small vias on wide-class nets and the SES import gives them the class
+    drill (annular width 0, design L9); growing them to the class diameter broke clearances on the F7 (2026-11-28)."""
+    import pcbnew
+
+    ds = board.GetDesignSettings()
+    min_annular = ds.m_ViasMinAnnularWidth
+    min_drill = ds.m_MinThroughDrill
+    fixed = 0
+    for t in board.GetTracks():
+        if t.Type() != pcbnew.PCB_VIA_T:
+            continue
+        diameter = t.GetWidth(pcbnew.F_Cu)
+        if (diameter - t.GetDrillValue()) // 2 >= min_annular:
+            continue
+        drill = diameter - 2 * min_annular
+        if drill >= min_drill:
+            t.SetDrill(drill)
+        elif t.GetNetname() in via_sizes:
+            d, h = via_sizes[t.GetNetname()]
+            t.SetWidth(pcbnew.FromMM(d))
+            t.SetDrill(pcbnew.FromMM(h))
+        else:
+            continue
+        fixed += 1
+    return fixed
+
+
+def _fix_annular_in_kicad(path: str, via_sizes: dict[str, tuple[float, float]]) -> int:
+    import pcbnew
+
+    board = pcbnew.LoadBoard(path)
+    fixed = _fix_annular(board, via_sizes)
+    pcbnew.SaveBoard(path, board)
+    return fixed
+
+
+def fix_via_annular(path: str, via_sizes: dict[str, tuple[float, float]]) -> int:
+    """_fix_annular on a board file, in a KiCad child. Returns the number of vias changed."""
+    return run_in_kicad(_fix_annular_in_kicad, path, via_sizes)
+
+
 def _import_in_kicad(path: str, ses_path: str, via_sizes: dict[str, tuple[float, float]]) -> int:
-    """Runs in the KiCad child: SES import, then every via with an annular width below the board minimum gets its net
-    class via size (Freerouting 2.6 sessions gave annular width 0 on wide-class vias, design L9)."""
+    """Runs in the KiCad child: SES import, then the vias without a minimum annular ring are fixed (_fix_annular)."""
     import pcbnew
 
     board = pcbnew.LoadBoard(path)
     if not pcbnew.ImportSpecctraSES(board, ses_path):
         raise RuntimeError(f"SES import failed: {ses_path}")
-    min_annular = board.GetDesignSettings().m_ViasMinAnnularWidth
-    fixed = 0
-    for t in board.GetTracks():
-        if t.Type() != pcbnew.PCB_VIA_T:
-            continue
-        if (t.GetWidth(pcbnew.F_Cu) - t.GetDrillValue()) // 2 < min_annular and t.GetNetname() in via_sizes:
-            diameter, drill = via_sizes[t.GetNetname()]
-            t.SetWidth(pcbnew.FromMM(diameter))
-            t.SetDrill(pcbnew.FromMM(drill))
-            fixed += 1
+    fixed = _fix_annular(board, via_sizes)
     pcbnew.SaveBoard(path, board)
     return fixed
 
 
 def import_session(board_path: str, ses_path: str, out_path: str) -> int:
-    """Copies board_path to out_path and imports the Freerouting session there. Returns the number of vias given their
-    net class size because their annular width was below the board minimum."""
+    """Copies board_path to out_path and imports the Freerouting session there. Returns the number of vias fixed
+    because their annular width was below the board minimum (_fix_annular)."""
     copy_board(board_path, out_path)
     classes, patterns = read_net_settings(project_file(board_path, ".kicad_pro"))
     nets = run_in_kicad(_net_names_in_kicad, board_path)
@@ -272,7 +306,7 @@ class FreeroutingEngine:
             routed = read_board(out)
             score = (len(drc.unconnected), len(drc.errors), len(routed.vias), _track_length(routed))
             notes.append(f"freerouting attempt {i}: {len(drc.unconnected)} unconnected, {len(drc.errors)} DRC errors, "
-                         f"{len(routed.vias)} vias, {fixed} via(s) resized to their class, {widened} track(s) widened to the "
+                         f"{len(routed.vias)} vias, {fixed} via(s) without annular ring fixed (drill narrowed, or class size), {widened} track(s) widened to the "
                          f"board minimum")
             if best is None or score < best[0]:
                 best = (score, routed, i)
