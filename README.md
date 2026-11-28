@@ -34,6 +34,23 @@ routed entirely by hand and locked; the tool adds nothing to them. "Backbone" ne
 drawn by hand and locked; the tool adds the remaining connections. See design.md, section 6.3, and the examples in
 tests/data/tiny/tiny.pnr.toml and tests/data/f7_run8/f7.pnr.toml.
 
+## Rust PathFinder backend (optional)
+
+The A* search and the clearance maps of the PathFinder engine also exist in Rust (rust/pfcore, a PyO3 extension
+module). With the same seed it returns the very same paths as the Python code, several times faster. Build it with
+cargo (no maturin needed):
+
+    rust/build.sh        # cargo build --release -j 4, then copies the .so to src/kicad_pnr/engines/pfcore.abi3.so
+
+and select it in BOARD.pnr.toml:
+
+    [routing]
+    pathfinder_backend = "rust"   # default "python"
+    pathfinder_threads = 1        # above 1: connections with disjoint boxes routed in parallel (different result)
+
+Without the built extension, a run with `pathfinder_backend = "rust"` does not route with PathFinder and says so in
+its notes. The tests of the extension are skipped until it is built.
+
 ## Tests
 
     python3 -m pytest -q             # everything but the slow runs on real boards
