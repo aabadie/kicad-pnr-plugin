@@ -27,6 +27,7 @@ class CleanupReport:
     trimmed: int
     off45_fixed: int
     widened: int
+    narrowed_back: int
 
 
 def _report(path: str, work_dir: str, tag: str) -> DrcReport:
@@ -247,7 +248,7 @@ def fix_off45(path: str, work_dir: str) -> int:
 
 
 # ---------------------------------------------------------------- narrow tracks
-def _widen_in_kicad(path: str, iso_nets: frozenset[str], iso_mm: float | None) -> int:
+def _widen_in_kicad(path: str, iso_nets: frozenset[str], iso_mm: float | None) -> list[tuple[str, float]]:
     """From prototypes/widen.py: each unlocked segment narrower than its class width gets the widest width of its
     ladder that keeps the clearance (class clearances, isolation, board edge) to every other net on its layer."""
     import fnmatch
@@ -289,7 +290,7 @@ def _widen_in_kicad(path: str, iso_nets: frozenset[str], iso_mm: float | None) -
     outline = pcbnew.SHAPE_POLY_SET()
     b.GetBoardPolygonOutlines(outline)
     edge_clear = pcbnew.ToMM(b.GetDesignSettings().m_CopperEdgeClearance)
-    widened = 0
+    widened: list[tuple[str, float]] = []
     for t in list(b.GetTracks()):
         if t.Type() != pcbnew.PCB_TRACE_T or t.IsLocked() or t.GetLayer() not in layers:
             continue
@@ -326,9 +327,9 @@ def _widen_in_kicad(path: str, iso_nets: frozenset[str], iso_mm: float | None) -
                     ok = False
                     break
             if ok:
-                widened += 1
                 done = True
                 uid = t.m_Uuid.AsString()
+                widened.append((uid, w0))
                 for entry in others[layer]:
                     if entry[2] == uid:
                         entry[1] = shape(t, layer, 0.0)
@@ -339,19 +340,52 @@ def _widen_in_kicad(path: str, iso_nets: frozenset[str], iso_mm: float | None) -
     return widened
 
 
-def widen(path: str, model: BoardModel, config: PnrConfig) -> int:
+def widen(path: str, model: BoardModel, config: PnrConfig) -> list[tuple[str, float]]:
     """Widens each unlocked track narrower than its class width to the widest width (class width down to the routed
-    width + 0.05 mm, in 0.1 mm steps) that keeps the clearance. Returns how many segments were widened."""
+    width + 0.05 mm, in 0.1 mm steps) that keeps the clearance. Returns (uuid, width before) of each widened
+    segment."""
     complete, _ = critical_nets(model, config)
     iso = frozenset(n for n in complete if model.net_class_of.get(n) in config.critical.complete_netclasses)
     return run_in_kicad(_widen_in_kicad, path, iso, config.critical.isolation_mm)
 
 
+def _set_widths_in_kicad(path: str, widths: dict[str, float]) -> int:
+    import pcbnew
+
+    b = pcbnew.LoadBoard(path)
+    done = 0
+    for t in b.GetTracks():
+        w = widths.get(t.m_Uuid.AsString())
+        if w is not None and t.Type() == pcbnew.PCB_TRACE_T:
+            t.SetWidth(pcbnew.FromMM(w))
+            done += 1
+    pcbnew.SaveBoard(path, b)
+    return done
+
+
+def undo_rule_widths(path: str, widened: list[tuple[str, float]], work_dir: str) -> int:
+    """Puts back the width before widening of each widened segment the DRC flags with a track_width error: widen only
+    knows the class widths, while a custom rule of the .kicad_dru (for example "wider than 0.3 mm means at least
+    1.5 mm") can forbid the widened width. Returns how many segments were narrowed back."""
+    if not widened:
+        return 0
+    before = dict(widened)
+    fill_zones(path)
+    drc = run_drc(path, os.path.join(work_dir, "cleanup-widen-drc.json"))
+    flagged = {i.uuid: before[i.uuid] for v in drc.errors if v.type == "track_width" for i in v.items
+               if i.uuid in before}
+    if not flagged:
+        return 0
+    return run_in_kicad(_set_widths_in_kicad, path, flagged)
+
+
 def cleanup(path: str, model: BoardModel, config: PnrConfig, work_dir: str) -> CleanupReport:
-    """Merge vias, remove dangling copper, fix off-45 segments, then widen (when routing.widen is set), in place."""
+    """Merge vias, remove dangling copper, fix off-45 segments, then widen (when routing.widen is set) and undo the
+    widenings a custom track width rule forbids, in place."""
     os.makedirs(work_dir, exist_ok=True)
     merged = merge_vias(path)
     removed, trimmed = remove_dangling(path, work_dir)
     off45 = fix_off45(path, work_dir)
-    widened = widen(path, model, config) if config.routing.widen else 0
-    return CleanupReport(merged, removed, trimmed, off45, widened)
+    widened = widen(path, model, config) if config.routing.widen else []
+    narrowed = undo_rule_widths(path, widened, work_dir)
+    return CleanupReport(merged, removed, trimmed, off45, len(widened) - narrowed, narrowed)

@@ -28,5 +28,25 @@ def test_off45_segment_replaced(tiny_board, tmp_path):
 
 def test_widen_vcc_tap(tiny_board, tmp_path):
     p = vcc_tap_at(tiny_board, tmp_path, 0.25)
-    assert widen(p, read_board(p), load_config(p)) >= 1
+    assert len(widen(p, read_board(p), load_config(p))) >= 1
     assert max(t.width for t in read_board(p).tracks if t.net == "VCC" and not t.locked) == pytest.approx(0.5)
+
+
+def test_widening_that_breaks_a_custom_width_rule_is_undone(tiny_board, tmp_path):
+    import os
+
+    from kicad_pnr.kicad.drc import run_drc
+    from kicad_pnr.stages.cleanup import cleanup
+
+    p = vcc_tap_at(tiny_board, tmp_path, 0.25)
+    with open(os.path.splitext(p)[0] + ".kicad_dru", "a", encoding="utf-8") as fh:
+        fh.write('(rule "wide power or nothing"\n'
+                 '  (condition "A.Type == \'Track\' && A.NetName == \'VCC\' && A.Width > 0.3mm")\n'
+                 '  (constraint track_width (min 1.5mm)))\n')
+    rep = cleanup(p, read_board(p), load_config(p), str(tmp_path / "work"))
+    assert rep.narrowed_back >= 1
+    taps = [t.width for t in read_board(p).tracks if t.net == "VCC" and not t.locked]
+    assert taps and max(taps) == pytest.approx(0.25)
+    unlocked = {t.uuid for t in read_board(p).tracks if not t.locked}
+    drc = run_drc(p, str(tmp_path / "after.json"))
+    assert not [i for v in drc.errors if v.type == "track_width" for i in v.items if i.uuid in unlocked]

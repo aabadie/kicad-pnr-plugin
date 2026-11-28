@@ -186,7 +186,8 @@ def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> 
         report_cleanup = cleanup(cleaned, read_board(cleaned), config, work)
         notes.append(f"cleanup: {report_cleanup.merged} via(s) merged, {report_cleanup.removed} dangling item(s) "
                      f"removed, {report_cleanup.trimmed} trimmed, {report_cleanup.off45_fixed} off-45 segment(s) "
-                     f"fixed, {report_cleanup.widened} segment(s) widened")
+                     f"fixed, {report_cleanup.widened} segment(s) widened, {report_cleanup.narrowed_back} narrowed back "
+                     f"(custom track width rule)")
         current = cleaned
         seconds["cleanup"] = time.monotonic() - t
         t = time.monotonic()
