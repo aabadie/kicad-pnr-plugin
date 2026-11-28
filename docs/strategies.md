@@ -46,6 +46,34 @@
   cost and are listed in the notes. Limits: same grid model as exact (0/90 degree tracks, two layers); pins
   already joined to copper and complete nets are skipped.
 
+## Placement (`kicad-pnr place`)
+
+Runs on a copy: `<board>.place.kicad_pcb`, a report `<board>.place.md` (cost terms as read and placed, rules met and
+violated, every violation) and a picture `<board>.place.png` (outline, locked copper, corridors, regions, ratsnest,
+free parts coloured by block). Exit code 0 when no rule is broken, 1 otherwise.
+
+1. **read and constraints** (placement/io.py, constraints.py): parts with their courtyard and pads at rotation 0,
+   locked copper as obstacles, the [placement] rules; fixed parts, blocks, regions.
+2. **ring** (`method = "ring"`, ring.py): the F7 generator's greedy placer. Parts in order (near-rule parts after
+   their target, decoupling capacitors spread over the rail pins of their block's ICs, then the rest towards the
+   centre of their placed signal pads); for each, the free spots on rings around its target with the four
+   rotations, scored by wire length; the spots that keep its region and near rule first.
+3. **global** (`method = "global"`, global_place.py): quadratic placement (one sparse solve per axis, cliques of
+   pin-to-pin springs, rule attachments as springs, fixed parts as anchors), then gradient descent with an
+   electrostatic density term (bin grid of twice the median part size, potential by cosine transform, fixed charge
+   for fixed parts, corridors, locked copper and the outside of the outline) and region penalties, until the
+   overflow is under 8 %.
+4. **legalization** (legalize.py): Tetris-like, nearest legal spot of each part (near-rule parts first, then by
+   size), courtyard gaps, outline, corridors, copper, regions and near rules kept when there is room.
+5. **orientation** (orient.py): local search over the four rotations of each free part, then exact enumeration of
+   the 4^n rotations of clusters of up to 6 parts attached to the same IC side. Cost (cost.py): pin-level wire length
+   (minimum spanning tree per signal net), ratsnest crossings times `crossing_weight`, and rule penalties: decoupling
+   capacitor rail pad to its IC pin (and ground pad not nearer), near-rule pad to its target, series resistor end to
+   its source (the IC pin on a point-to-point net), crystal pads to the oscillator pins.
+
+Not yet: detailed placement by annealing, routability loop with the tile global router, tidy pass, enclosure
+openings (fit.py), outline polygons (the outline is the box of Edge.Cuts).
+
 ## Measured numbers (F7 board, 4 layers, 160 x 110 mm, KSZ9563 0.4 mm QFN-64)
 
 - Full run (Freerouting with early stop, rust repair, cleanup, DRC): about 6 minutes.
@@ -60,3 +88,8 @@
   others are complete Ethernet pairs, unconnected or already routed), 30 escaped on a 28 x 28 grid of 0.4 mm with
   2 vias, optimal in 79 s; not escaped: four +1V2 pins (plane on In2.Cu, no free via spot next to them) and one
   GND pin. The escape copper alone adds no DRC error.
+- Placement of the F7 run 8 input (tests/data/f7_run8, rules of the F7 generator in f7_place.pnr.toml): 124 free
+  parts (202 fixed, 134 of them by locked copper). Ring + orientation in 10 s: no overlap, outline, copper or
+  corridor clash, 43 of 43 near rules, 1 region left (D11, pulled to the latch of another block), wire 4241 mm
+  and 660 crossings against 4256 mm and 672 for the current F7 placement. Global + legalization + orientation in
+  12 s: 41 of 43 near rules, wire 4444 mm, 735 crossings.

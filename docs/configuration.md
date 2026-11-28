@@ -58,9 +58,38 @@ key (for example `routing.grid`), and the run stops with exit code 2.
 
 ## [placement]
 
-Reserved for the placement refinement (milestone M3): `enabled` (must stay false), `max_move_mm`, `rotate`
-("none", "passives", "all"), `fixed`, `escape_halo_mm`, `fine_pitch_mm`, `[[placement.near]]` (`part`, `pad`,
-`max_mm`). The keys are validated but not used yet.
+Automatic placement, `kicad-pnr place BOARD` (milestone M3, tasks 1 to 4). `enabled` must stay false: placement is
+not part of `run` yet.
+
+| key | type | default | use |
+| --- | --- | --- | --- |
+| `method` | "global" or "ring" | "global" | "global": quadratic placement with a density term, legalization, orientation; "ring": the F7 greedy ring placer, then orientation. |
+| `fixed` | list of references | [] | Parts that stay where they are. Locked footprints and parts with locked copper ending on a pad are fixed too. |
+| `plane_nets` | list of nets | nets of the copper zones | Nets left out of the wire length and the crossings (their pins reach a plane). |
+| `part_gap_mm` | number >= 0 | 0.5 | Courtyard gap inside a block. |
+| `block_gap_mm` | number >= 0 | 1.2 | Courtyard gap between blocks (routing channels). |
+| `margin_mm` | number >= 0 | 0.4 | Courtyards stay this far inside the outline (box of Edge.Cuts), except parts with an `edge` rule. |
+| `block_reach_mm` | positive number | none | Region of a block without one in `regions`: the box of its fixed parts (connectors, holes and test points left out) grown by this. |
+| `corridors` | list of [x0, y0, x1, y1] | [] | Placement keep-outs (board mm); the router may still use them. |
+| `blocks` | table name = [references] | schematic sheets | Groups of parts; a part in no listed block is a block of its own. |
+| `regions` | table block = [x0, y0, x1, y1] | {} | Rectangle the courtyards of a block stay in (soft: a part with no room there, or pulled out by a near rule, is reported). |
+| `crossing_weight` | number >= 0 | 1.0 | Cost of one ratsnest crossing, in mm of wire. |
+| `rotate` | "none", "passives", "all" | "all" | Parts the orientation optimiser may turn. |
+| `max_move_mm`, `escape_halo_mm`, `fine_pitch_mm` | positive number | none | Reserved, not used yet. |
+
+Rule tables, each an array of tables:
+
+- `[[placement.near]]` `part`, `pad` ("REF.PAD", for example "U1.3"), `max_mm`: a pad of `part` within `max_mm` of
+  that pad (decoupling, series resistors at their source, crystal load capacitors, pull-downs at their pin). The
+  placers place the part there first; its pad on the net of the target pad turns towards it.
+- `[[placement.keepout_under]]` `part`, `margin_mm` (default 0): no other courtyard within the margin of that part
+  (crystal, antenna).
+- `[[placement.edge]]` `part`, `side` ("left", "right", "top", "bottom"), `max_mm` (default 0.5): the courtyard
+  within `max_mm` of that side of the outline (connectors, antenna).
+
+Obstacles read from the board: locked tracks and vias (a part on the top side meets F.Cu copper, on the bottom
+B.Cu, a part with through-hole pads every layer) and rule areas that keep footprints out. Footprints without pads
+(logos) are ignored. A reference, pad or block that the board lacks is a configuration error.
 
 ## Example: simple 2-layer board
 

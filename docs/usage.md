@@ -48,12 +48,15 @@ result with the KiCad DRC. It never moves a part and never removes a locked item
     PYTHONPATH=src python3 -m kicad_pnr check BOARD.kicad_pcb [--config FILE]
     PYTHONPATH=src python3 -m kicad_pnr run BOARD.kicad_pcb [--in-place] [--engines freerouting,pathfinder]
                                                              [--seed N] [--attempts N] [--config FILE]
+    PYTHONPATH=src python3 -m kicad_pnr place BOARD.kicad_pcb [--config FILE] [--method global|ring]
 
 - `check`: fills a copy, runs the DRC and lists what is fixed, which critical nets are ready, the warnings and
   what would block a run. The board is not changed.
 - `run`: the whole pipeline (strategies.md). Writes `BOARD.pnr.kicad_pcb` (with its project files) next to the
   board. `--in-place` overwrites the board after a timestamped backup and refuses to run while KiCad has the
   board open (lock file). `--engines`, `--seed` and `--attempts` override `run.*` of the configuration.
+- `place`: places the free parts (configuration `[placement]`) into `BOARD.place.kicad_pcb`, with a report
+  `BOARD.place.md` and a picture `BOARD.place.png` (strategies.md, Placement). Exit code 1 when a rule is broken.
 
 ## Run folder and report
 
