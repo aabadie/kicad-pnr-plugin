@@ -81,9 +81,34 @@ class CriticalSettings:
     isolation_exempt_footprints: tuple[str, ...] = ()
 
 
+Rect = tuple[float, float, float, float]
+
+
 @dataclass(frozen=True)
 class PlacementSettings:
+    """Automatic placement (milestone M3, `kicad-pnr place`, src/kicad_pnr/placement/)."""
     enabled: bool = False
+    # "global": quadratic placement with a density term, legalization, orientation; "ring": the F7 greedy ring placer
+    method: str = "global"
+    fixed: tuple[str, ...] = ()
+    # nets left out of the wire length (planes); None: the nets of the board's copper zones
+    plane_nets: tuple[str, ...] | None = None
+    part_gap_mm: float = 0.5
+    block_gap_mm: float = 1.2
+    margin_mm: float = 0.4
+    # region of a block without one in `regions`: the box of its fixed parts grown by this (None: no region)
+    block_reach_mm: float | None = None
+    corridors: tuple[Rect, ...] = ()
+    blocks: Mapping[str, tuple[str, ...]] | None = None
+    regions: Mapping[str, Rect] = field(default_factory=lambda: MappingProxyType({}))
+    near: tuple[Mapping[str, Any], ...] = ()
+    keepout_under: tuple[Mapping[str, Any], ...] = ()
+    edge: tuple[Mapping[str, Any], ...] = ()
+    crossing_weight: float = 1.0
+    max_move_mm: float | None = None
+    rotate: str = "all"
+    escape_halo_mm: float | None = None
+    fine_pitch_mm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -207,15 +232,79 @@ def _strategies(key: str, value: Any) -> tuple[str, ...]:
     return names
 
 
-def _near(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
+def _rule_tables(key: str, value: Any, keys: dict[str, Check], required: tuple[str, ...],
+                 defaults: dict[str, Any]) -> tuple[Mapping[str, Any], ...]:
     if not isinstance(value, list):
-        raise ConfigError(f"{key}: expected an array of tables [[placement.near]], got {value!r}")
-    hints = []
-    for i, hint in enumerate(value):
-        if not isinstance(hint, dict):
-            raise ConfigError(f"{key}[{i}]: expected a table, got {hint!r}")
-        hints.append(MappingProxyType(_section(f"{key}[{i}]", hint, NEAR_KEYS)))
-    return tuple(hints)
+        raise ConfigError(f"{key}: expected an array of tables [[{key}]], got {value!r}")
+    out = []
+    for i, table in enumerate(value):
+        if not isinstance(table, dict):
+            raise ConfigError(f"{key}[{i}]: expected a table, got {table!r}")
+        checked = _section(f"{key}[{i}]", table, keys)
+        for name in required:
+            if name not in checked:
+                raise ConfigError(f"{key}[{i}].{name}: missing")
+        out.append(MappingProxyType({**defaults, **checked}))
+    return tuple(out)
+
+
+def _pad_ref(key: str, value: Any) -> str:
+    text = _text(key, value)
+    ref, _, num = text.partition(".")
+    if not ref or not num:
+        raise ConfigError(f'{key}: expected "REF.PAD" (for example "U1.3"), got {value!r}')
+    return text
+
+
+def _side(key: str, value: Any) -> str:
+    if value not in ("left", "right", "top", "bottom"):
+        raise ConfigError(f'{key}: expected "left", "right", "top" or "bottom", got {value!r}')
+    return value
+
+
+def _near(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
+    return _rule_tables(key, value, NEAR_KEYS, ("part", "pad", "max_mm"), {})
+
+
+def _keepout_under(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
+    return _rule_tables(key, value, KEEPOUT_UNDER_KEYS, ("part",), {"margin_mm": 0.0})
+
+
+def _edge(key: str, value: Any) -> tuple[Mapping[str, Any], ...]:
+    return _rule_tables(key, value, EDGE_KEYS, ("part", "side"), {"max_mm": 0.5})
+
+
+def _rect(key: str, value: Any) -> Rect:
+    if not isinstance(value, list) or len(value) != 4 or not all(_is_number(v) for v in value):
+        raise ConfigError(f"{key}: expected [x0, y0, x1, y1] in mm, got {value!r}")
+    x0, y0, x1, y1 = (float(v) for v in value)
+    if x1 <= x0 or y1 <= y0:
+        raise ConfigError(f"{key}: expected x0 < x1 and y0 < y1, got {value!r}")
+    return x0, y0, x1, y1
+
+
+def _rects(key: str, value: Any) -> tuple[Rect, ...]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{key}: expected a list of [x0, y0, x1, y1], got {value!r}")
+    return tuple(_rect(f"{key}[{i}]", v) for i, v in enumerate(value))
+
+
+def _blocks(key: str, value: Any) -> Mapping[str, tuple[str, ...]]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key}: expected a table of block name = [references], got {value!r}")
+    return MappingProxyType({name: _texts(f"{key}.{name}", refs) for name, refs in value.items()})
+
+
+def _regions(key: str, value: Any) -> Mapping[str, Rect]:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key}: expected a table of block name = [x0, y0, x1, y1], got {value!r}")
+    return MappingProxyType({name: _rect(f"{key}.{name}", r) for name, r in value.items()})
+
+
+def _method(key: str, value: Any) -> str:
+    if value not in ("global", "ring"):
+        raise ConfigError(f'{key}: expected "global" or "ring", got {value!r}')
+    return value
 
 
 RUN_KEYS: dict[str, Check] = {
@@ -238,10 +327,16 @@ COMPLETE_KEYS: dict[str, Check] = {
     "netclasses": _texts, "nets": _texts, "isolation_mm": _positive_number, "isolation_exempt_footprints": _texts,
 }
 BACKBONE_KEYS: dict[str, Check] = {"netclasses": _texts, "nets": _texts}
-NEAR_KEYS: dict[str, Check] = {"part": _text, "pad": _text, "max_mm": _positive_number}
+NEAR_KEYS: dict[str, Check] = {"part": _text, "pad": _pad_ref, "max_mm": _positive_number}
+KEEPOUT_UNDER_KEYS: dict[str, Check] = {"part": _text, "margin_mm": _nonnegative_number}
+EDGE_KEYS: dict[str, Check] = {"part": _text, "side": _side, "max_mm": _nonnegative_number}
 PLACEMENT_KEYS: dict[str, Check] = {
     "enabled": _boolean, "max_move_mm": _positive_number, "rotate": _rotate, "fixed": _texts,
     "escape_halo_mm": _positive_number, "fine_pitch_mm": _positive_number, "near": _near,
+    "method": _method, "plane_nets": _texts, "part_gap_mm": _nonnegative_number,
+    "block_gap_mm": _nonnegative_number, "margin_mm": _nonnegative_number, "block_reach_mm": _positive_number,
+    "corridors": _rects, "blocks": _blocks, "regions": _regions, "keepout_under": _keepout_under, "edge": _edge,
+    "crossing_weight": _nonnegative_number,
 }
 
 
@@ -292,12 +387,18 @@ def load_config(board_path: str, explicit_path: str | None = None) -> PnrConfig:
     backbone = _section("critical.backbone", critical_table.get("backbone", {}), BACKBONE_KEYS)
     escape = _section("escape", data.get("escape", {}), ESCAPE_KEYS)
     placement = _section("placement", data.get("placement", {}), PLACEMENT_KEYS)
-    if placement.get("enabled", False):
-        raise ConfigError("placement.enabled: placement refinement is not implemented yet (milestone M3)")
+    if placement.pop("enabled", False):
+        raise ConfigError("placement.enabled: placement inside `run` is not implemented yet (milestone M3: use "
+                          "`kicad-pnr place`)")
+    blocks = placement.get("blocks")
+    if blocks is not None:
+        for name in placement.get("regions", {}):
+            if name not in blocks:
+                raise ConfigError(f"placement.regions.{name}: unknown block (blocks: {', '.join(sorted(blocks))})")
     critical = CriticalSettings(
         complete_netclasses=complete.get("netclasses", ()), complete_nets=complete.get("nets", ()),
         backbone_netclasses=backbone.get("netclasses", ()), backbone_nets=backbone.get("nets", ()),
         isolation_mm=complete.get("isolation_mm"),
         isolation_exempt_footprints=complete.get("isolation_exempt_footprints", ()))
-    return PnrConfig(RunSettings(**run), RoutingSettings(**routing), critical, PlacementSettings(enabled=False), path,
+    return PnrConfig(RunSettings(**run), RoutingSettings(**routing), critical, PlacementSettings(**placement), path,
                      EscapeSettings(**escape))
