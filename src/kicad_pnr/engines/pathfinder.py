@@ -35,7 +35,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import ModuleType
 
 import numpy as np
@@ -100,6 +100,8 @@ class PathfinderSettings:
     seed: int
     backend: str = "python"
     threads: int = 1
+    # net name -> the only layer (0 F.Cu, 1 B.Cu) its tracks may use, without vias (routing.net_layers)
+    net_layer: Mapping[str, int] = field(default_factory=dict)
 
 
 def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> PathfinderSettings:
@@ -117,7 +119,10 @@ def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> Pathfinder
                               neigh_mm=0.5, delta_mm=0.03, delta_hard_mm=0.02, widths=widths, fixed_nets=complete,
                               isolation_nets=iso, isolation_mm=config.critical.isolation_mm,
                               iterations=config.routing.pathfinder_iterations, seed=seed,
-                              backend=config.routing.pathfinder_backend, threads=config.routing.pathfinder_threads)
+                              backend=config.routing.pathfinder_backend, threads=config.routing.pathfinder_threads,
+                              net_layer={n: (0 if layer == "F.Cu" else 1) for n in model.net_class_of
+                                         for pat, layer in config.routing.net_layers.items()
+                                         if fnmatch.fnmatchcase(n, pat) and n not in complete})
 
 
 def neck_width(route_width: float, pad_narrow_sides: Iterable[float], min_width: float) -> float:
@@ -599,6 +604,10 @@ class _Router:
                 for L in range(2):
                     passable[L] = ~(base_tr[L].ravel() | ((cnt_tr[L] - own_tr[nc][L]) > 0))
                 via_block = base_v | ((cnt_vi - own_vi[nc]) > 0) | no_via_in_pad
+                only = s.net_layer.get(self.b.GetNetInfo().GetNetItem(nc).GetNetname())
+                if only is not None:
+                    passable[1 - only] = False
+                    via_block = np.ones_like(via_block)
                 free_by_net[nc] = (passable, via_block)
         for nc in task_nets:
             ring = np.zeros((self.ny, self.nx), dtype=bool)

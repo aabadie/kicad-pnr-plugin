@@ -197,3 +197,26 @@ def add_extra_zones(path: str) -> None:
     from kicad_pnr.kicad.worker import run_in_kicad
 
     run_in_kicad(_add_zones_in_kicad, path)
+
+
+def add_locked_wall(board: str, x: float = 115.0, y0: float = 103.0, y1: float = 130.0) -> None:
+    """A locked 0.5 mm GND track on F.Cu from (x, y0) to (x, y1): the signals of the left half of the tiny board can
+    only cross it through the 3 mm gap at the top, or on B.Cu."""
+    from kicad_pnr.kicad.worker import run_in_kicad
+
+    run_in_kicad(_add_wall_in_kicad, board, x, y0, y1)
+
+
+def _add_wall_in_kicad(board: str, x: float, y0: float, y1: float) -> None:
+    import pcbnew
+
+    b = pcbnew.LoadBoard(board)
+    t = pcbnew.PCB_TRACK(b)
+    t.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y0)))
+    t.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y1)))
+    t.SetWidth(pcbnew.FromMM(0.5))
+    t.SetLayer(pcbnew.F_Cu)
+    t.SetNet(b.FindNet("GND"))
+    t.SetLocked(True)
+    b.Add(t)
+    pcbnew.SaveBoard(board, b)

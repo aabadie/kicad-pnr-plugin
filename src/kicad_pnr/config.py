@@ -40,6 +40,9 @@ class RoutingSettings:
     # best board early and the repair stage finishes it (on the F7, its best result comes in its 2nd strategy).
     freerouting_timeout_min: int | None = None
     freerouting_optimizer: bool = True
+    # Net name pattern (fnmatch) -> the only copper layer its autorouted tracks may use ("F.Cu" or "B.Cu"), no vias:
+    # fast nets kept over the solid ground plane under F.Cu.
+    net_layers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     pathfinder_iterations: int = 60
     # "rust" (default): the pfcore extension, built with rust/build.sh; "python": the reference A*, same paths.
     pathfinder_backend: str = "rust"
@@ -127,6 +130,15 @@ def _rotate(key: str, value: Any) -> str:
     return value
 
 
+def _net_layers(key: str, value: Any) -> Mapping[str, str]:
+    if not isinstance(value, dict) or not all(isinstance(k, str) and k for k in value):
+        raise ConfigError(f"{key}: expected a table of net pattern = \"F.Cu\" or \"B.Cu\", got {value!r}")
+    for k, v in value.items():
+        if v not in ("F.Cu", "B.Cu"):
+            raise ConfigError(f'{key}.{k}: expected "F.Cu" or "B.Cu", got {v!r}')
+    return MappingProxyType(dict(value))
+
+
 def _backend(key: str, value: Any) -> str:
     if value not in ("python", "rust"):
         raise ConfigError(f'{key}: expected "python" or "rust", got {value!r}')
@@ -151,7 +163,7 @@ ROUTING_KEYS: dict[str, Check] = {
     "grid_mm": _positive_number, "via_diameter_mm": _positive_number, "via_drill_mm": _positive_number,
     "autoroute_width": _widths, "widen": _boolean, "keep_unlocked_copper": _boolean, "freerouting_jar": _text,
     "java": _text, "freerouting_passes": _positive_int, "pathfinder_iterations": _positive_int,
-    "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean,
+    "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean, "net_layers": _net_layers,
     "pathfinder_backend": _backend, "pathfinder_threads": _positive_int,
 }
 COMPLETE_KEYS: dict[str, Check] = {

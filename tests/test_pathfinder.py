@@ -31,6 +31,20 @@ def test_routes_tiny_whole_board(tiny_job, tmp_path):
     assert off45_tracks(read_board(out)) == []
 
 
+def test_pathfinder_keeps_a_restricted_net_on_its_layer(tiny_job):
+    from helpers import add_locked_wall
+    from kicad_pnr.kicad.read import read_board
+
+    add_locked_wall(tiny_job.board_path)
+    tiny_job = replace(tiny_job, model=read_board(tiny_job.board_path))
+    routing = replace(tiny_job.config.routing, net_layers={"SIG*": "F.Cu"})
+    job = replace(tiny_job, config=replace(tiny_job.config, routing=routing))
+    res = PathfinderEngine().route(job)
+    sig = [t for t in res.changes.tracks if t.net.startswith("SIG")]
+    assert sig and {t.layer for t in sig} == {"F.Cu"}
+    assert not [v for v in res.changes.vias if v.net.startswith("SIG")]
+
+
 def test_same_seed_same_result(tiny_job):
     assert PathfinderEngine().route(tiny_job).changes == PathfinderEngine().route(tiny_job).changes
 

@@ -66,3 +66,18 @@ def test_pathfinder_backend_and_threads_keys(tmp_path):
     toml.write_text("[routing]\npathfinder_threads = 0\n")
     with pytest.raises(ConfigError, match=r"routing\.pathfinder_threads"):
         load_config(str(tmp_path / "b.kicad_pcb"), str(toml))
+
+
+def test_net_layers_key(tmp_path):
+    import pytest
+
+    from kicad_pnr.config import ConfigError, load_config
+
+    toml = tmp_path / "b.pnr.toml"
+    toml.write_text('[routing]\nnet_layers = { "ETH_*" = "F.Cu", "SIG?" = "B.Cu" }\n')
+    cfg = load_config(str(tmp_path / "b.kicad_pcb"), str(toml))
+    assert dict(cfg.routing.net_layers) == {"ETH_*": "F.Cu", "SIG?": "B.Cu"}
+    assert dict(load_config(str(tmp_path / "c.kicad_pcb")).routing.net_layers) == {}
+    toml.write_text('[routing]\nnet_layers = { "ETH_*" = "In1.Cu" }\n')
+    with pytest.raises(ConfigError, match=r"routing\.net_layers"):
+        load_config(str(tmp_path / "b.kicad_pcb"), str(toml))

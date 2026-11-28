@@ -4,6 +4,7 @@ Freerouting is GPL-3.0 and is only ever run as a separate process. Version 2.x c
 to: the command line always disables it, together with the GUI. Freerouting is not deterministic, so `attempts`
 copies run in parallel and the best imported result wins on (unconnected items, DRC errors, vias, track length).
 """
+import fnmatch
 import json
 import math
 import os
@@ -129,6 +130,63 @@ def pad_dsn_clearances(text: str, margin_um: float) -> str:
     return _CLEARANCE.sub(lambda m: f"(clearance {float(m.group(1)) + margin_um:g}", text)
 
 
+def _dsn_token(name: str) -> str:
+    return f'"{name}"' if re.search(r'[\s()"]', name) else name
+
+
+def restrict_dsn_layers(text: str, layer_of_net: dict[str, str]) -> tuple[str, int]:
+    """Moves every net of layer_of_net out of its DSN class into a copy of that class whose circuit uses only the given
+    layer (Specctra use_layer), named <class>__<layer>; a class left without nets is dropped. Returns the new text and
+    the number of nets moved."""
+    out: list[str] = []
+    moved = 0
+    pos = 0
+    for m in re.finditer(r"\(class ", text):
+        if m.start() < pos:
+            continue
+        depth, i = 0, m.start()
+        while True:
+            ch = text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif ch == '"':
+                i = text.index('"', i + 1)
+            i += 1
+        end = i + 1
+        body = text[m.end():i]
+        first = body.index("(") if "(" in body else len(body)
+        tokens = re.findall(r'"[^"]*"|[^\s"]+', body[:first])
+        cls, names = tokens[0], [t.strip('"') for t in tokens[1:]]
+        tail = body[first:]
+        keep = [n for n in names if n not in layer_of_net]
+        by_layer: dict[str, list[str]] = {}
+        for n in names:
+            if n in layer_of_net:
+                by_layer.setdefault(layer_of_net[n], []).append(n)
+        if not by_layer:
+            continue
+        blocks: list[str] = []
+        if keep:
+            blocks.append(f"(class {cls} " + " ".join(_dsn_token(n) for n in keep) + "\n      " + tail.lstrip() + ")")
+        for layer, nets in by_layer.items():
+            if "(circuit" in tail:
+                new_tail = tail.replace("(circuit", f"(circuit\n        (use_layer {layer})", 1)
+            else:
+                new_tail = f"(circuit\n        (use_layer {layer})\n      )\n      " + tail.lstrip()
+            blocks.append(f"(class {cls}__{layer} " + " ".join(_dsn_token(n) for n in nets) + "\n      "
+                          + new_tail.lstrip() + ")")
+            moved += len(nets)
+        out.append(text[pos:m.start()])
+        out.append("\n    ".join(blocks))
+        pos = end
+    out.append(text[pos:])
+    return "".join(out), moved
+
+
 def prepare_dsn(board_path: str, dsn_path: str, model: BoardModel, config: PnrConfig) -> tuple[str, ...]:
     """Writes the DSN of board_path for Freerouting. The board itself is not changed: a copy next to the DSN gets the
     autoroute widths in its project file, the isolation keep-outs and the other preparations. Returns notes."""
@@ -152,10 +210,14 @@ def prepare_dsn(board_path: str, dsn_path: str, model: BoardModel, config: PnrCo
     emptied = _empty_pins(dsn_path, complete)
     with open(dsn_path, encoding="utf-8") as fh:
         text = fh.read()
+    layer_of_net = {n: layer for n in model.net_class_of for pat, layer in config.routing.net_layers.items()
+                    if fnmatch.fnmatchcase(n, pat) and n not in complete}
+    text, moved = restrict_dsn_layers(pad_dsn_clearances(text, DSN_CLEARANCE_MARGIN_UM), layer_of_net)
     with open(dsn_path, "w", encoding="utf-8") as fh:
-        fh.write(pad_dsn_clearances(text, DSN_CLEARANCE_MARGIN_UM))
+        fh.write(text)
     return notes + (f"DSN: {emptied} complete net(s) left out of the routing",
-                    f"DSN: clearances + {DSN_CLEARANCE_MARGIN_UM:g} um against Freerouting rounding")
+                    f"DSN: clearances + {DSN_CLEARANCE_MARGIN_UM:g} um against Freerouting rounding",
+                    f"DSN: {moved} net(s) restricted to one layer (routing.net_layers)")
 
 
 def _fix_annular(board: object, via_sizes: dict[str, tuple[float, float]]) -> int:

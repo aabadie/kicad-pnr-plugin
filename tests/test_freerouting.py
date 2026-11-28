@@ -110,6 +110,41 @@ def test_tiny_routes_completely(tiny_job, tmp_path):
     assert r.errors == () and r.unconnected == ()
 
 
+def test_dsn_net_layers_move_nets_to_a_single_layer_class():
+    """Nets restricted to one layer leave their class for a copy of it that uses only that layer (Specctra use_layer):
+    fast nets stay over the solid ground plane (F7, 2026-11-28)."""
+    from kicad_pnr.engines.freerouting import restrict_dsn_layers
+
+    text = ("(network\n    (class kicad_default A \"/x/B C\" D\n      (circuit\n        (use_via V)\n      )\n"
+            "      (rule\n        (width 150)\n        (clearance 150)\n      )\n    )\n"
+            "    (class HS E F\n      (rule\n        (width 200)\n      )\n    )\n)")
+    out, moved = restrict_dsn_layers(text, {"/x/B C": "F.Cu", "E": "F.Cu", "F": "B.Cu"})
+    assert moved == 3
+    assert "(class kicad_default A D" in out and "(class HS\n" not in out and "(class HS " not in out
+    assert "(class kicad_default__F.Cu \"/x/B C\"" in out and "(class HS__F.Cu E" in out and "(class HS__B.Cu F" in out
+    block = out[out.index("(class kicad_default__F.Cu"):]
+    block = block[:block.index("(class", 5)]
+    assert "(use_layer F.Cu)" in block and "(use_via V)" in block and "(width 150)" in block
+
+
+@requires_freerouting
+@pytest.mark.freerouting
+def test_freerouting_keeps_a_restricted_net_on_its_layer(tiny_job):
+    """With a locked F.Cu wall across the tiny board, Freerouting crosses it on B.Cu (2 vias on SIG1 / SIG2 without the
+    restriction, checked 2026-11-28); restricted to F.Cu, the SIG nets take the gap at the top instead."""
+    from helpers import add_locked_wall
+    from kicad_pnr.kicad.read import read_board as read
+
+    add_locked_wall(tiny_job.board_path)
+    tiny_job = replace(tiny_job, model=read(tiny_job.board_path))
+    routing = replace(tiny_job.config.routing, net_layers={"SIG*": "F.Cu"})
+    job = replace(tiny_job, config=replace(tiny_job.config, routing=routing))
+    res = FreeroutingEngine().route(job)
+    sig1 = [t for t in res.changes.tracks if t.net == "SIG1"]
+    assert sig1 and {t.layer for t in res.changes.tracks if t.net.startswith("SIG")} == {"F.Cu"}
+    assert not [v for v in res.changes.vias if v.net.startswith("SIG")]
+
+
 def test_prepare_dsn_survives_removing_several_zones(tiny_board, tmp_path):
     add_extra_zones(tiny_board)
     notes = prepare_dsn(tiny_board, str(tmp_path / "z.dsn"), read_board(tiny_board), load_config(tiny_board))
