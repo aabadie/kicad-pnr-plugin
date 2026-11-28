@@ -4,6 +4,10 @@ Place and route for KiCad boards. The designer places the parts roughly, locks t
 routes the critical nets by hand (locked); the tool routes everything else with selectable engines (Freerouting,
 PathFinder), cleans up, fills the zones and checks the result with the KiCad DRC.
 
+Documentation: docs/usage.md (what the board needs, install, command line, run folder, exit codes),
+docs/configuration.md (every BOARD.pnr.toml key, with examples), docs/strategies.md (stages, engines and
+measured numbers) and docs/project-specific.md (F7 scripts to generalise).
+
 Design: /work/iot-lab/plans/kicad-pnr/design.md. Plan and status: /work/iot-lab/plans/kicad-pnr/.
 Status: milestone M1 (command line, routing). Placement refinement (M3) and the editor button (M4) come later.
 
