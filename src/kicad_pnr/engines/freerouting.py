@@ -36,15 +36,26 @@ def jar_version(jar_path: str) -> tuple[int, int, int]:
     return int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
-def freerouting_command(config: PnrConfig, dsn: str, ses: str, threads: int) -> list[str]:
-    """The command line of one Freerouting run. 2.x: no GUI, no usage data, max_passes, and the optional job timeout
-    and optimiser switch; 1.x: the old -mp flag."""
+def board_min_track_um(board_path: str) -> int | None:
+    """The minimum track width of the board's project file rules, in micrometres (None when it has none)."""
+    with open(project_file(board_path, ".kicad_pro"), encoding="utf-8") as fh:
+        rules = json.load(fh).get("board", {}).get("design_settings", {}).get("rules", {})
+    width = rules.get("min_track_width")
+    return int(round(float(width) * 1000)) if width else None
+
+
+def freerouting_command(config: PnrConfig, dsn: str, ses: str, threads: int, neck_um: int | None = None) -> list[str]:
+    """The command line of one Freerouting run. 2.x: no GUI, no usage data, max_passes, the neck-down width (never
+    below the board minimum track width: Freerouting necked to 0.075 mm on the F7) and the optional job timeout and
+    optimiser switch; 1.x: the old -mp flag."""
     jar = os.path.expanduser(config.routing.freerouting_jar)
     passes = config.routing.freerouting_passes
     if jar_version(jar)[0] >= 2:
         cmd = [config.routing.java, "-jar", jar, "--gui.enabled=false",
                "--usage_and_diagnostic_data.disable_analytics=true", "-de", dsn, "-do", ses,
                f"--router.autorouter.max_passes={passes}", "-mt", str(threads)]
+        if neck_um is not None:
+            cmd.append(f"--router.neck_width_um={neck_um}")
         minutes = config.routing.freerouting_timeout_min
         if minutes is not None:
             cmd.append(f"--router.job_timeout={minutes // 60:02d}:{minutes % 60:02d}:00")
@@ -275,12 +286,13 @@ class FreeroutingEngine:
         notes = list(prepare_dsn(job.board_path, dsn, job.model, cfg))
         attempts = cfg.run.attempts
         threads = max(1, ((os.cpu_count() or 2) - 1) // attempts)
+        neck = board_min_track_um(job.board_path)
         runs = []
         for i in range(attempts):
             ses = os.path.join(work, f"attempt{i}.ses")
             log = os.path.join(work, f"attempt{i}.log")
             with open(log, "w", encoding="utf-8") as fh:
-                proc = subprocess.Popen(freerouting_command(cfg, dsn, ses, threads), cwd=work, stdout=fh,
+                proc = subprocess.Popen(freerouting_command(cfg, dsn, ses, threads, neck), cwd=work, stdout=fh,
                                         stderr=subprocess.STDOUT)
             runs.append((proc, ses, log))
         while any(p.poll() is None for p, _, _ in runs):

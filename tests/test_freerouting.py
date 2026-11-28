@@ -66,6 +66,18 @@ def test_a_via_without_annular_ring_keeps_its_routed_diameter(tiny_board, tmp_pa
     assert len(v) == 1 and v[0].diameter == pytest.approx(0.5) and v[0].drill == pytest.approx(0.3)
 
 
+def test_freerouting_never_necks_below_the_board_minimum_width(tiny_board, tiny_config):
+    """Freerouting 2.6 necked a +3V3A track down to 0.075 mm on the F7 (2026-11-28); widened to the 0.1 mm minimum it
+    broke a clearance. The neck width is set to the board minimum track width of the project file."""
+    from kicad_pnr.engines.freerouting import board_min_track_um
+
+    assert board_min_track_um(tiny_board) == 100
+    cmd = freerouting_command(tiny_config, "a.dsn", "a.ses", 3, neck_um=100)
+    assert "--router.neck_width_um=100" in cmd
+    old = replace(tiny_config, routing=replace(tiny_config.routing, freerouting_jar="/x/freerouting-1.9.0.jar"))
+    assert not [a for a in freerouting_command(old, "a.dsn", "a.ses", 3, neck_um=100) if "neck" in a]
+
+
 def test_dsn_protects_locked_copper_and_skips_complete_nets(tiny_board, tmp_path):
     dsn = str(tmp_path / "t.dsn")
     prepare_dsn(tiny_board, dsn, read_board(tiny_board), load_config(tiny_board))
