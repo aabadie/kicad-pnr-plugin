@@ -115,12 +115,13 @@ def test_dsn_net_layers_move_nets_to_a_single_layer_class():
     fast nets stay over the solid ground plane (F7, 2026-11-28)."""
     from kicad_pnr.engines.freerouting import restrict_dsn_layers
 
-    text = ("(network\n    (class kicad_default A \"/x/B C\" D\n      (circuit\n        (use_via V)\n      )\n"
+    text = ("(network\n    (class kicad_default A \"/x/B C\" \"unconnected-(J1-SBU1-PadA8)\" D\n      (circuit\n        (use_via V)\n      )\n"
             "      (rule\n        (width 150)\n        (clearance 150)\n      )\n    )\n"
             "    (class HS E F\n      (rule\n        (width 200)\n      )\n    )\n)")
     out, moved = restrict_dsn_layers(text, {"/x/B C": "F.Cu", "E": "F.Cu", "F": "B.Cu"})
     assert moved == 3
-    assert "(class kicad_default A D" in out and "(class HS\n" not in out and "(class HS " not in out
+    assert "(class kicad_default A \"unconnected-(J1-SBU1-PadA8)\" D" in out
+    assert "(class HS\n" not in out and "(class HS " not in out
     assert "(class kicad_default__F.Cu \"/x/B C\"" in out and "(class HS__F.Cu E" in out and "(class HS__B.Cu F" in out
     block = out[out.index("(class kicad_default__F.Cu"):]
     block = block[:block.index("(class", 5)]

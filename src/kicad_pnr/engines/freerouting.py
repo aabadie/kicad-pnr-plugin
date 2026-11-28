@@ -158,7 +158,8 @@ def restrict_dsn_layers(text: str, layer_of_net: dict[str, str]) -> tuple[str, i
             i += 1
         end = i + 1
         body = text[m.end():i]
-        first = body.index("(") if "(" in body else len(body)
+        # names end at the first parenthesis outside a quoted name ("unconnected-(J1-SBU1-PadA8)" is a name)
+        first = next((t.start() for t in re.finditer(r'"[^"]*"|\(', body) if t.group(0) == "("), len(body))
         tokens = re.findall(r'"[^"]*"|[^\s"]+', body[:first])
         cls, names = tokens[0], [t.strip('"') for t in tokens[1:]]
         tail = body[first:]
