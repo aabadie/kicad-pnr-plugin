@@ -8,15 +8,14 @@ Documentation: docs/usage.md (what the board needs, install, command line, run f
 docs/configuration.md (every BOARD.pnr.toml key, with examples), docs/strategies.md (stages, engines and
 measured numbers) and docs/project-specific.md (F7 scripts to generalise).
 
-Design: /work/iot-lab/plans/kicad-pnr/design.md. Plan and status: /work/iot-lab/plans/kicad-pnr/.
 Status: milestone M1 (command line, routing). Placement refinement (M3) and the editor button (M4) come later.
 
 ## Requirements
 
 - KiCad 9.0.8 (the pcbnew Python module and kicad-cli), Python 3.11 or later, numpy, scipy, matplotlib.
 - For the Freerouting engine: Java 25 and freerouting-2.6.0.jar (default path
-  ~/.local/share/kicad-pnr/freerouting-2.6.0.jar). Freerouting runs as a separate process, with its usage
-  statistics disabled.
+  ~/.local/share/kicad-pnr/freerouting-2.6.0.jar; the jar and the java binary are set with the routing keys
+  `freerouting_jar` and `java`). Freerouting runs as a separate process, with its usage statistics disabled.
 
 ## Usage
 
@@ -35,7 +34,7 @@ Status: milestone M1 (command line, routing). Placement refinement (M3) and the 
 The optional configuration file `BOARD.pnr.toml` sits next to the board: engine chain, seed, attempts, time
 budget, routing widths for the autorouter, and the critical nets. "Complete" nets (pairs, isolation nets) are
 routed entirely by hand and locked; the tool adds nothing to them. "Backbone" nets (power) have their wide paths
-drawn by hand and locked; the tool adds the remaining connections. See design.md, section 6.3, and the examples in
+drawn by hand and locked; the tool adds the remaining connections. See docs/configuration.md and the examples in
 tests/data/tiny/tiny.pnr.toml and tests/data/f7_run8/f7.pnr.toml.
 
 ## Rust PathFinder backend (optional)
