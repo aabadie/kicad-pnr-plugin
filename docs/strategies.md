@@ -39,8 +39,16 @@
   cell it enters (same sum in the python and rust backends), or may not enter them with "forbid"; it then detours to
   a stitching capacitor or changes layer. The global tile step adds `split_cost` per tile step between two tiles of
   different dominant reference nets with no allowed cell in either. Freerouting does not see it: with
-  `split_reroute` (after the repair stage), the aware nets routed across a split away from a capacitor are ripped and
-  routed again by the repair engines; the result is kept only if the DRC is not worse (errors and unconnected items).
+  `split_reroute` (after the repair stage), the aware nets routed across a split away from a capacitor are routed
+  again net by net, most uncovered crossings first. Each net is a transaction on a copy: its unlocked copper is
+  removed and every other unlocked item locked (PathFinder rips the unlocked copper of every net in its window, so
+  this keeps the other nets in place); the DRC lists its missing connections, whose boxes (3 mm margin) become the
+  windows; the repair strategies route them until one changes something, within `split_reroute_net_s`; a KiCad child
+  that fails or times out skips that window. The copy replaces the board only when the DRC is not worse (errors,
+  unconnected items), the net's uncovered crossings went down and the board's did not go up. A second pass with an
+  8 mm margin retries the nets not kept while time remains. The report has one line per net and pass (crossings
+  before and after, kept or reverted, seconds) and a total. The former all-at-once reroute (every such net ripped at
+  once and repaired as a whole) is gone: on the F7 it took 21 min, left 16 unconnected items and was reverted.
   Limits: vias of the aware nets (layer changes of the return current) are not costed; with "forbid" a connection
   whose pads sit on two islands with no allowed crossing is left unrouted.
 - **exact** (repair strategy or engine): 0/1 multi-commodity flow on a coarse grid (pitch at least the width plus
