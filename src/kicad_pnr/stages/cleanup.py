@@ -1,8 +1,9 @@
-"""Cleanup stage (design 6.6, stage 6): duplicate vias, dangling copper, off-45 segments, narrow tracks.
+"""Cleanup stage (design 6.6, stage 6): duplicate vias, dangling copper, off-45 segments, jogs, narrow tracks.
 
-From prototypes/cleanup.py, prototypes/octi_patch.py and prototypes/widen.py. Locked items are never touched. The
-DRC-driven steps work in rounds and undo a round that makes the board worse: a round that adds an unconnected item
-(dangling removal), or a DRC error or an unconnected item (off-45 fix).
+From prototypes/cleanup.py, prototypes/octi_patch.py and prototypes/widen.py. Locked items are never touched, except
+the overhang of a locked segment beyond a mid-segment junction (trimmed) and, with routing.smooth_locked, the jogs of
+locked chains (stages/smooth.py). The DRC-driven steps work in rounds and undo a round that makes the board worse: a
+round that adds an unconnected item (dangling removal), or a DRC error or an unconnected item (off-45 fix, jogs).
 """
 import json
 import math
@@ -15,7 +16,10 @@ from kicad_pnr.kicad.drc import DrcReport, run_drc
 from kicad_pnr.kicad.fill import fill_zones
 from kicad_pnr.kicad.worker import run_in_kicad
 from kicad_pnr.model import BoardModel
+from kicad_pnr.geometry import locked_signature
+from kicad_pnr.kicad.read import read_board
 from kicad_pnr.stages.check import critical_nets
+from kicad_pnr.stages.smooth import SmoothReport, smooth_jogs
 
 Point = tuple[float, float]
 
@@ -28,6 +32,9 @@ class CleanupReport:
     off45_fixed: int
     widened: int
     narrowed_back: int
+    trimmed_locked: int = 0
+    smooth: SmoothReport | None = None
+    locked_changes: frozenset[tuple[object, ...]] = frozenset()
 
 
 def _report(path: str, work_dir: str, tag: str) -> DrcReport:
@@ -100,9 +107,18 @@ def _is_leaf(b: object, t: object) -> bool:
     return all(math.hypot(p[0] - pts[0][0], p[1] - pts[0][1]) <= w for p in pts)
 
 
+def _in_pad(b: object, t: object, q: object) -> bool:
+    """True when point q (board units) lies in a pad of the board on the layer of track t."""
+    for fp in b.GetFootprints():
+        for pad in fp.Pads():
+            if pad.IsOnLayer(t.GetLayer()) and pad.HitTest(q):
+                return True
+    return False
+
+
 def _trim(t: object, b: object) -> bool:
     """Moves the free end of track t back to the contact nearest to it along the track. False when both ends are in
-    contact or the item is a via."""
+    contact, the item is a via, or the free end lies in a pad (the pad side is never trimmed)."""
     import pcbnew
 
     tm = pcbnew.ToMM
@@ -123,6 +139,8 @@ def _trim(t: object, b: object) -> bool:
     free_z = (1.0 - us[-1]) * length > w
     if free_a == free_z:
         return False
+    if _in_pad(b, t, a if free_a else z):
+        return False
     u = us[0] if free_a else us[-1]
     q = pcbnew.VECTOR2I(pcbnew.FromMM(ax + u * dx), pcbnew.FromMM(ay + u * dy))
     if free_a:
@@ -132,32 +150,39 @@ def _trim(t: object, b: object) -> bool:
     return True
 
 
-def _dangling_in_kicad(path: str, ids: list[str]) -> tuple[int, int]:
+def _dangling_in_kicad(path: str, ids: list[str], frozen_nets: frozenset[str]) -> tuple[int, int, int]:
+    """Unlocked dangling leaves are deleted and unlocked T-junction tails trimmed; a locked segment is never deleted,
+    only its overhang beyond a mid-segment junction is trimmed (not on the nets of frozen_nets). Returns (removed,
+    trimmed unlocked, trimmed locked)."""
     import pcbnew
 
     wanted = set(ids)
     b = pcbnew.LoadBoard(path)
     b.BuildConnectivity()
     doomed = []
-    trimmed = 0
+    trimmed = trimmed_locked = 0
     for t in list(b.GetTracks()):
-        if t.m_Uuid.AsString() not in wanted or t.IsLocked():
+        if t.m_Uuid.AsString() not in wanted:
             continue
-        if _is_leaf(b, t):
+        if t.IsLocked():
+            if t.GetNetname() not in frozen_nets and not _is_leaf(b, t) and _trim(t, b):
+                trimmed_locked += 1
+        elif _is_leaf(b, t):
             doomed.append(t)
         elif _trim(t, b):
             trimmed += 1
     for t in doomed:
         b.Delete(t)
     pcbnew.SaveBoard(path, b)
-    return len(doomed), trimmed
+    return len(doomed), trimmed, trimmed_locked
 
 
-def remove_dangling(path: str, work_dir: str) -> tuple[int, int]:
-    """Removes the unlocked dangling leaves listed by the DRC and trims T-junction tails, in rounds (at most 8), undoing
-    a round that adds an unconnected item. Returns (removed, trimmed)."""
+def remove_dangling(path: str, work_dir: str, frozen_nets: frozenset[str] = frozenset()) -> tuple[int, int, int]:
+    """Removes the unlocked dangling leaves listed by the DRC and trims T-junction tails, unlocked or locked (the free
+    overhang of a locked pre-route that the router joined in the middle; never on the nets of frozen_nets), in rounds
+    (at most 8), undoing a round that adds an unconnected item. Returns (removed, trimmed, locked trimmed)."""
     rep0 = _report(path, work_dir, "dangling-0")
-    removed = trimmed = 0
+    removed = trimmed = trimmed_locked = 0
     keep = path + ".before-round"
     for r in range(8):
         ids = sorted({v.items[0].uuid for v in rep0.warnings + rep0.errors
@@ -165,8 +190,8 @@ def remove_dangling(path: str, work_dir: str) -> tuple[int, int]:
         if not ids:
             break
         shutil.copyfile(path, keep)
-        n_removed, n_trimmed = run_in_kicad(_dangling_in_kicad, path, ids)
-        if n_removed + n_trimmed == 0:
+        n_removed, n_trimmed, n_locked = run_in_kicad(_dangling_in_kicad, path, ids, frozen_nets)
+        if n_removed + n_trimmed + n_locked == 0:
             break
         rep1 = _report(path, work_dir, f"dangling-{r + 1}")
         if len(rep1.unconnected) > len(rep0.unconnected):
@@ -174,10 +199,11 @@ def remove_dangling(path: str, work_dir: str) -> tuple[int, int]:
             break
         removed += n_removed
         trimmed += n_trimmed
+        trimmed_locked += n_locked
         rep0 = rep1
     if os.path.exists(keep):
         os.remove(keep)
-    return removed, trimmed
+    return removed, trimmed, trimmed_locked
 
 
 # ---------------------------------------------------------------- off-45 segments
@@ -380,12 +406,17 @@ def undo_rule_widths(path: str, widened: list[tuple[str, float]], work_dir: str)
 
 
 def cleanup(path: str, model: BoardModel, config: PnrConfig, work_dir: str) -> CleanupReport:
-    """Merge vias, remove dangling copper, fix off-45 segments, then widen (when routing.widen is set) and undo the
-    widenings a custom track width rule forbids, in place."""
+    """Merge vias, remove dangling copper (and trim the overhang of locked segments), fix off-45 segments, smooth the
+    jogs, then widen (when routing.widen is set) and undo the widenings a custom track width rule forbids, in place.
+    locked_changes: the locked item keys (geometry.locked_signature) that the cleanup removed or added."""
     os.makedirs(work_dir, exist_ok=True)
     merged = merge_vias(path)
-    removed, trimmed = remove_dangling(path, work_dir)
+    removed, trimmed, trimmed_locked = remove_dangling(path, work_dir, critical_nets(model, config)[0])
     off45 = fix_off45(path, work_dir)
+    smooth = smooth_jogs(path, read_board(path), config, work_dir)
     widened = widen(path, model, config) if config.routing.widen else []
     narrowed = undo_rule_widths(path, widened, work_dir)
-    return CleanupReport(merged, removed, trimmed, off45, len(widened) - narrowed, narrowed)
+    after = read_board(path)
+    changes = frozenset(set(locked_signature(model)) ^ set(locked_signature(after)))
+    return CleanupReport(merged, removed, trimmed, off45, len(widened) - narrowed, narrowed, trimmed_locked, smooth,
+                         changes)

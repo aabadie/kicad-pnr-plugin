@@ -2,7 +2,7 @@
 
 - the KiCad DRC finds no error and no unconnected item (warnings are only reported);
 - no straight segment is off a multiple of 45 degrees (a locked one is reported as drawn by the designer);
-- every locked footprint, track, via and zone is unchanged;
+- every locked footprint, track, via and zone is unchanged (except the changes the cleanup reports);
 - the copper of every complete critical net is unchanged.
 Also reported, not judged: per net the length of track narrower than its class width (track width policy, 6.10), and
 per backbone net the number of tracks and vias the tool added.
@@ -45,8 +45,9 @@ def _net_copper(model: BoardModel, nets: frozenset[str]) -> tuple[tuple[object, 
 
 
 def accept(before: BoardModel, after: BoardModel, drc: DrcReport, complete_nets: frozenset[str],
-           backbone_nets: frozenset[str]) -> AcceptReport:
-    """Judges the result `after` of a run on the input `before`, with drc the DRC of the filled result."""
+           backbone_nets: frozenset[str], allowed_locked: frozenset[tuple[object, ...]] = frozenset()) -> AcceptReport:
+    """Judges the result `after` of a run on the input `before`, with drc the DRC of the filled result.
+    allowed_locked: locked item keys that the cleanup changed on purpose (overhang trim, routing.smooth_locked)."""
     problems: list[Problem] = []
     for v in drc.errors:
         problems.append(Problem("drc_error", f"{v.type}: {v.description}", *_where(v)))
@@ -57,8 +58,8 @@ def accept(before: BoardModel, after: BoardModel, drc: DrcReport, complete_nets:
         who = "locked, drawn by the designer: left untouched" if t.locked else "drawn by the tool"
         problems.append(Problem("off45", f"track of {t.net} on {t.layer} is not at a multiple of 45 degrees ({who})",
                                 t.x0, t.y0))
-    if locked_signature(before) != locked_signature(after):
-        changed = len(set(locked_signature(before)) ^ set(locked_signature(after)))
+    changed = len((set(locked_signature(before)) ^ set(locked_signature(after))) - allowed_locked)
+    if changed:
         problems.append(Problem("locked_changed", f"locked items differ between the input and the result "
                                                   f"({changed} item key(s) added or missing)"))
     for net in sorted(complete_nets):

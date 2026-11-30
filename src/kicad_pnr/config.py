@@ -34,6 +34,8 @@ class RoutingSettings:
     via_drill_mm: float | None = None
     autoroute_width: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
     widen: bool = True
+    # Cleanup smooths the jogs of locked copper too (pre-routes); unlocked copper is always smoothed.
+    smooth_locked: bool = False
     keep_unlocked_copper: bool = False
     freerouting_jar: str = "~/.local/share/kicad-pnr/freerouting-2.6.0.jar"
     java: str = "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
@@ -353,7 +355,8 @@ RUN_KEYS: dict[str, Check] = {
 }
 ROUTING_KEYS: dict[str, Check] = {
     "grid_mm": _positive_number, "via_diameter_mm": _positive_number, "via_drill_mm": _positive_number,
-    "autoroute_width": _widths, "widen": _boolean, "keep_unlocked_copper": _boolean, "freerouting_jar": _text,
+    "autoroute_width": _widths, "widen": _boolean, "smooth_locked": _boolean, "keep_unlocked_copper": _boolean,
+    "freerouting_jar": _text,
     "java": _text, "freerouting_passes": _positive_int, "pathfinder_iterations": _positive_int,
     "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean, "net_layers": _net_layers,
     "pathfinder_backend": _backend, "pathfinder_threads": _positive_int,

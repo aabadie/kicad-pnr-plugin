@@ -16,7 +16,7 @@ def test_duplicate_via_merged(tiny_board, tmp_path):
 
 def test_dangling_stub_removed_and_t_junction_kept(tiny_board, tmp_path):
     p = stub_and_tee(tiny_board, tmp_path)
-    removed, trimmed = remove_dangling(p, str(tmp_path))
+    removed, trimmed, _ = remove_dangling(p, str(tmp_path))
     assert removed >= 1
     assert sig2_still_connected(p, tmp_path)
 

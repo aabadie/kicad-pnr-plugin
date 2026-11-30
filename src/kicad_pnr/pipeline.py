@@ -206,7 +206,15 @@ def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> 
         notes.append(f"cleanup: {report_cleanup.merged} via(s) merged, {report_cleanup.removed} dangling item(s) "
                      f"removed, {report_cleanup.trimmed} trimmed, {report_cleanup.off45_fixed} off-45 segment(s) "
                      f"fixed, {report_cleanup.widened} segment(s) widened, {report_cleanup.narrowed_back} narrowed back "
-                     f"(custom track width rule)")
+                     f"(custom track width rule), {report_cleanup.trimmed_locked} locked overhang(s) "
+                     f"trimmed")
+        sm = report_cleanup.smooth
+        if sm is not None:
+            per_class = ", ".join(f"{k} {v.chains} ({v.segments_before} -> {v.segments_after})"
+                                  for k, v in sm.by_class.items())
+            notes.append(f"smooth: {sm.chains} chain(s) simplified, {sm.segments_before} -> {sm.segments_after} "
+                         f"segment(s){' [' + per_class + ']' if per_class else ''}, {sm.undone} chain(s) put back "
+                         f"after the DRC{', all changes undone (DRC worse)' if sm.reverted_all else ''}")
         current = cleaned
         seconds["cleanup"] = time.monotonic() - t
         t = time.monotonic()
@@ -218,7 +226,8 @@ def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> 
             drc = run_drc(current, final_json)
             notes.append("final DRC without schematic parity: no schematic next to the board")
         after_model = read_board(current)
-        acc = accept(model, after_model, drc, check_rep.complete_nets, check_rep.backbone_nets)
+        acc = accept(model, after_model, drc, check_rep.complete_nets, check_rep.backbone_nets,
+                     report_cleanup.locked_changes)
         seconds["drc_accept"] = time.monotonic() - t
         for i, box in enumerate(windows_from_drc(drc)[:20]):
             render_box(current, box, final_json, os.path.join(run_dir, f"problem-{i + 1}.png"))
