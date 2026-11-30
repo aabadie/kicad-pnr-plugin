@@ -105,6 +105,12 @@ nets, threads, backend, split map) and refuses the window with `pathfinder not r
 above `routing.pathfinder_memory_mb` (default 4000); the engine then returns no change. The estimate is meant to be
 an upper bound; it is logged in the window log (`pathfinder: memory estimate`).
 
+Measured (routing child peak RSS): F7 repair window (28 x 30 mm, 151 connections, rust) 746 MB before, 477 MB after
+with 1 thread, 859 MB before, 580 MB after with 4 threads, same paths; estimate 685 MB. Whole F7 board in the
+enclosure (151 x 147 mm, 1551 x 1516 cells, 295 nets, 434 connections, rust, 1 thread): 19.4 GB before (stopped by
+the kernel), 1014 MB after for 60 passes in 54 min; estimate 1533 MB. Synthetic 1000 x 1000 grid with 160 nets:
+1679 MB before, 101 MB after.
+
 ## Measured numbers (F7 board, 4 layers, 160 x 110 mm, KSZ9563 0.4 mm QFN-64)
 
 - Full run (Freerouting with early stop, rust repair, cleanup, DRC): about 6 minutes.
