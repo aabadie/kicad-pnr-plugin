@@ -16,6 +16,7 @@ from kicad_pnr.kicad.drc import DrcReport, DrcViolation, run_drc
 from kicad_pnr.kicad.files import copy_board
 from kicad_pnr.kicad.fill import fill_zones
 from kicad_pnr.kicad.read import read_board
+from kicad_pnr.kicad.worker import KicadStepError
 from kicad_pnr.model import Box, BoardModel, ChangeSet
 
 
@@ -107,7 +108,11 @@ def repair(board_path: str, out_path: str, model: BoardModel, config: PnrConfig,
                 if time.monotonic() >= deadline:
                     break
                 job = RouteJob(out_path, read_board(out_path), config, work_dir, w, config.run.seed, deadline)
-                res = make_engine(name).route(job)
+                try:
+                    res = make_engine(name).route(job)
+                except KicadStepError as e:
+                    notes.append(f"repair round {r + 1}, window {i + 1}, {name} failed, board left as it was: {e}")
+                    continue
                 notes.extend(res.notes)
                 if res.changes.is_empty():
                     continue

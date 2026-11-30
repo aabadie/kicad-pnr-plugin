@@ -9,6 +9,7 @@ from kicad_pnr.model import ChangeSet, NewTrack
 import kicad_pnr.stages.repair as repair_module
 from kicad_pnr.config import load_config
 from kicad_pnr.kicad.read import read_board
+from kicad_pnr.kicad.worker import KicadStepError
 from kicad_pnr.stages.repair import repair, windows_from_drc
 
 
@@ -105,3 +106,19 @@ def test_exact_strategy_repairs_the_tiny_board(tiny_board, tmp_path):
     assert any("exact:" in n for n in res.notes), res.notes
     assert any(", exact: kept" in n for n in res.notes), res.notes
     assert res.drc.errors == ()
+
+
+class _TimedOutEngine:
+    """Fails like a KiCad child killed at its timeout (a window started at the end of the budget)."""
+    name = "timedout"
+
+    def route(self, job):
+        raise KicadStepError("_route_in_kicad: no result within 60 s, the KiCad child was killed")
+
+
+def test_a_window_whose_kicad_child_times_out_is_skipped(tiny_board, tmp_path, monkeypatch):
+    monkeypatch.setattr(repair_module, "make_engine", lambda name: _TimedOutEngine())
+    res = repair(tiny_board, str(tmp_path / "r.kicad_pcb"), read_board(tiny_board), load_config(tiny_board),
+                 ("timedout",), str(tmp_path), time.monotonic() + 600, rounds=1)
+    assert res.changes.is_empty()
+    assert any("timedout failed" in n and "no result within 60 s" in n for n in res.notes)
