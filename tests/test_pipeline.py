@@ -37,42 +37,51 @@ def test_run_with_escape_routes_as_locked_preroutes(tiny_board):
 
 
 def _fake_review(nets: tuple[str, ...]):
+    """One uncovered crossing per net, none on the trial board of a net (its file name starts with the net)."""
     from kicad_pnr.kicad.planes import Crossing, SplitReview
 
     def review(path, patterns, overrides, points, allow_mm, fill=False):
+        name = os.path.basename(path)
+        left = tuple(n for n in nets if not name.startswith(n + "-"))
         return SplitReview({"F.Cu": "", "B.Cu": ""}, (), {n: 1.0 for n in nets},
-                           tuple(Crossing(n, "B.Cu", 0.0, 0.0, ("A", "B"), False) for n in nets), ())
+                           tuple(Crossing(n, "B.Cu", 0.0, 0.0, ("A", "B"), False) for n in left), ())
     return review
 
 
 def _split_run(tiny_board, monkeypatch, nets: tuple[str, ...]) -> dict:
-    import kicad_pnr.pipeline as pl
+    import kicad_pnr.stages.split as split
 
-    monkeypatch.setattr(pl, "review_splits", _fake_review(nets))
+    monkeypatch.setattr(split, "review_splits", _fake_review(nets))
     with open(tiny_board.replace(".kicad_pcb", ".pnr.toml"), "a") as fh:
         fh.write('\n[routing]\nsplit_aware_nets = ["SIG*"]\nsplit_reroute = true\n')
     assert main(["run", tiny_board, "--engines", "pathfinder,pathfinder"]) == 0
     return json.load(open(latest_report(tiny_board)))
 
 
-def test_split_reroute_routes_the_nets_again_with_the_isolation_kept(tiny_board, monkeypatch):
-    rep = _split_run(tiny_board, monkeypatch, ("SIG1", "SIG2", "SIG3", "SIG4"))
+def test_split_reroute_routes_the_nets_again_one_at_a_time(tiny_board, monkeypatch):
+    rep = _split_run(tiny_board, monkeypatch, ("SIG1", "SIG2"))
     notes = rep["engine_notes"]
-    assert any(n.startswith("split reroute:") and "4 net(s) removed" in n for n in notes), notes
-    assert any(n.startswith("split reroute kept: 0 error(s) and 0 unconnected") for n in notes), notes
+    assert any(n.startswith("split reroute SIG1, pass 1 (3 mm): crossings 1 -> 0, kept") for n in notes), notes
+    assert any(n.startswith("split reroute SIG2, pass 1 (3 mm): crossings 1 -> 0, kept") for n in notes), notes
+    assert any(n.startswith("split reroute total:") and "2 of 2 net(s) kept" in n for n in notes), notes
+    assert not any("net(s) removed and routed again" in n for n in notes)
     assert rep["accept"]["problems"] == [] and rep["after"]["errors"] == 0 and rep["after"]["unconnected"] == 0
 
 
 def test_split_reroute_that_makes_the_board_worse_is_reverted(tiny_board, monkeypatch):
-    import kicad_pnr.pipeline as pl
-    from kicad_pnr.kicad.files import copy_board
-    from kicad_pnr.stages.repair import RepairResult
+    import kicad_pnr.stages.split as split
+    from kicad_pnr.engines.base import EngineResult
+    from kicad_pnr.model import ChangeSet
 
-    def no_repair(src, out, model, config, engines, work, deadline):
-        copy_board(src, out)
-        return RepairResult(None, (), None, ())
+    class Nothing:
+        name = "nothing"
 
-    monkeypatch.setattr(pl, "repair", no_repair)
+        def route(self, job):
+            return EngineResult(ChangeSet(), 0.0, (), ())
+
+    monkeypatch.setattr(split, "make_engine", lambda name: Nothing())
     rep = _split_run(tiny_board, monkeypatch, ("SIG1",))
-    assert any(n.startswith("split reroute reverted") for n in rep["engine_notes"]), rep["engine_notes"]
+    notes = rep["engine_notes"]
+    assert any(n.startswith("split reroute SIG1, pass 1 (3 mm): crossings 1 -> 0, reverted") and "DRC worse" in n
+               for n in notes), notes
     assert rep["after"]["unconnected"] == 0

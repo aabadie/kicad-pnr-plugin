@@ -161,17 +161,53 @@ def review_splits(path: str, patterns: Sequence[str], overrides: Mapping[str, st
                         None if points is None else tuple(points), allow_mm, fill)
 
 
-def _strip_in_kicad(path: str, nets: tuple[str, ...]) -> int:
+@dataclass(frozen=True)
+class Isolated:
+    """What isolate_net did: unlocked items of the net removed, uuids of the other items it locked, and uuids of the
+    items left on the net (pads, locked tracks and vias, zones), by which the DRC's unconnected items are matched."""
+    removed: int
+    locked: tuple[str, ...]
+    net_items: frozenset[str]
+
+
+def _isolate_in_kicad(path: str, net: str) -> Isolated:
     import pcbnew
 
     board = pcbnew.LoadBoard(path)
-    gone = [t for t in board.GetTracks() if not t.IsLocked() and t.GetNetname() in nets]
+    gone = [t for t in board.GetTracks() if not t.IsLocked() and t.GetNetname() == net]
     for t in gone:
         board.Delete(t)
+    locked: list[str] = []
+    for t in board.GetTracks():
+        if not t.IsLocked():
+            t.SetLocked(True)
+            locked.append(t.m_Uuid.AsString())
+    items = {t.m_Uuid.AsString() for t in board.GetTracks() if t.GetNetname() == net}
+    items |= {p.m_Uuid.AsString() for fp in board.GetFootprints() for p in fp.Pads() if p.GetNetname() == net}
+    items |= {z.m_Uuid.AsString() for z in board.Zones() if z.GetNetname() == net}
     pcbnew.SaveBoard(path, board)
-    return len(gone)
+    return Isolated(len(gone), tuple(locked), frozenset(items))
 
 
-def strip_nets(path: str, nets: Sequence[str]) -> int:
-    """Removes the unlocked tracks and vias of these nets from a board file; returns how many."""
-    return run_in_kicad(_strip_in_kicad, path, tuple(nets))
+def isolate_net(path: str, net: str) -> Isolated:
+    """In place: removes the unlocked tracks and vias of one net and locks every other unlocked track and via, so that
+    a router run on the board moves that net only (undo the locks with unlock_items)."""
+    return run_in_kicad(_isolate_in_kicad, path, net)
+
+
+def _unlock_in_kicad(path: str, uuids: frozenset[str]) -> int:
+    import pcbnew
+
+    board = pcbnew.LoadBoard(path)
+    n = 0
+    for t in board.GetTracks():
+        if t.m_Uuid.AsString() in uuids:
+            t.SetLocked(False)
+            n += 1
+    pcbnew.SaveBoard(path, board)
+    return n
+
+
+def unlock_items(path: str, uuids: Sequence[str]) -> int:
+    """In place: unlocks the tracks and vias with these uuids; returns how many were found."""
+    return run_in_kicad(_unlock_in_kicad, path, frozenset(uuids))

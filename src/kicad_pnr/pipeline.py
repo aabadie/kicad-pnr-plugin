@@ -26,13 +26,13 @@ from kicad_pnr.kicad.apply import apply_changes
 from kicad_pnr.kicad.drc import DrcReport, run_drc
 from kicad_pnr.kicad.files import board_base, copy_board, project_file, require_project
 from kicad_pnr.kicad.fill import fill_zones
-from kicad_pnr.kicad.planes import review_splits, strip_nets
 from kicad_pnr.kicad.read import read_board
 from kicad_pnr.model import BoardModel, ChangeSet
 from kicad_pnr.stages.accept import AcceptReport, accept
 from kicad_pnr.stages.check import CheckReport, check
 from kicad_pnr.stages.cleanup import cleanup
 from kicad_pnr.stages.repair import repair, windows_from_drc
+from kicad_pnr.stages.split import split_reroute
 from kicad_pnr.stages.report import render_box, write_report
 
 
@@ -120,44 +120,6 @@ def _drc_summary(drc: DrcReport) -> dict[str, object]:
             "warnings": len(drc.warnings)}
 
 
-def keeps_board(before: DrcReport, after: DrcReport) -> bool:
-    """A split reroute is kept only when the DRC finds no more errors and no more unconnected items than before."""
-    return len(after.errors) <= len(before.errors) and len(after.unconnected) <= len(before.unconnected)
-
-
-def split_reroute(current: str, run_dir: str, model: BoardModel, config: PnrConfig, engines: tuple[str, ...],
-                  work: str, deadline: float) -> tuple[str, tuple[str, ...]]:
-    """routing.split_reroute, after the repair stage: the unlocked copper of the split-aware nets that cross a split
-    away from every allowed crossing is removed (on a copy) and the repair engines route them again, split-aware,
-    with the isolation and every other rule of the repair stage. The result is kept only when the DRC finds no more
-    errors and no more unconnected items than on the board before (keeps_board); otherwise the board before is
-    returned, so that the step never makes a board worse."""
-    r = config.routing
-    rev = review_splits(current, r.split_aware_nets, r.reference_layer, r.split_crossings, r.split_allow_mm)
-    nets = sorted({c.net for c in rev.uncovered})
-    if not nets:
-        return current, (f"split reroute: {len(rev.crossings)} split crossing(s), all near an allowed crossing",)
-    if time.monotonic() >= deadline:
-        return current, ("split reroute skipped: no time left in the budget",)
-    fill_zones(current)
-    before = run_drc(current, os.path.join(run_dir, "02-split-before-drc.json"))
-    stripped = os.path.join(run_dir, "02-split-strip.kicad_pcb")
-    copy_board(current, stripped)
-    removed = strip_nets(stripped, nets)
-    fill_zones(stripped)
-    out = os.path.join(run_dir, "02-split.kicad_pcb")
-    rep = repair(stripped, out, read_board(stripped), config, engines, os.path.join(work, "split"), deadline)
-    fill_zones(out)
-    after = run_drc(out, os.path.join(run_dir, "02-split-drc.json"))
-    head = (f"split reroute: {len(rev.uncovered)} of {len(rev.crossings)} split crossing(s) away from an allowed "
-            f"crossing; {removed} item(s) of {len(nets)} net(s) removed and routed again")
-    counts = (f"{len(after.errors)} error(s) and {len(after.unconnected)} unconnected item(s), against "
-              f"{len(before.errors)} and {len(before.unconnected)} before")
-    if keeps_board(before, after):
-        return out, (head, *rep.notes, f"split reroute kept: {counts}")
-    return current, (head, *rep.notes, f"split reroute reverted: {counts}")
-
-
 def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> RunSummary:
     """Runs the whole pipeline on a board and writes the report; see the module docstring."""
     start = time.monotonic()
@@ -234,7 +196,7 @@ def run_pipeline(board_path: str, config: PnrConfig, in_place: bool = False) -> 
             r = config.routing
             if r.split_reroute and r.split_aware_nets:
                 t = time.monotonic()
-                current, split_notes = split_reroute(current, run_dir, model, config, engines[1:], work, deadline)
+                current, split_notes = split_reroute(current, run_dir, config, engines[1:], work, deadline)
                 notes.extend(split_notes)
                 seconds["split_reroute"] = time.monotonic() - t
         t = time.monotonic()

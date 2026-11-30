@@ -76,14 +76,15 @@ class RoutingSettings:
     # track's layer changes net or has a void (math.inf for "forbid": the cell is closed to them), except within
     # split_allow_mm of an allowed crossing: the points of split_crossings, or when it is None the stitching
     # capacitors found on the board. reference_layer: "F.Cu" / "B.Cu" -> its reference layer (default: the nearest
-    # inner layer with copper zones). split_reroute: after the bulk router, the unlocked copper of the aware nets that
-    # cross a split elsewhere is removed, so that the repair stage routes them again.
+    # inner layer with copper zones). split_reroute: after the repair stage, the aware nets that cross a split away
+    # from an allowed crossing are routed again one at a time (stages/split.py), each within split_reroute_net_s.
     split_aware_nets: tuple[str, ...] = ()
     split_crossings: tuple[tuple[float, float], ...] | None = None
     split_cost: float = 50.0
     split_allow_mm: float = 2.0
     reference_layer: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     split_reroute: bool = False
+    split_reroute_net_s: float = 180.0
 
 
 @dataclass(frozen=True)
@@ -362,6 +363,7 @@ ROUTING_KEYS: dict[str, Check] = {
     "repair_exact_max_connections": _positive_int, "repair_exact_time_limit_s": _positive_number,
     "split_aware_nets": _texts, "split_crossings": _points, "split_cost": _split_cost,
     "split_allow_mm": _nonnegative_number, "reference_layer": _reference_layers, "split_reroute": _boolean,
+    "split_reroute_net_s": _positive_number,
 }
 ESCAPE_KEYS: dict[str, Check] = {
     "enabled": _boolean, "parts": _texts, "margin_mm": _positive_number, "time_limit_s": _positive_number,
