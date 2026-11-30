@@ -21,6 +21,7 @@ key (for example `routing.grid`), and the run stops with exit code 2.
 | `via_diameter_mm`, `via_drill_mm` | positive number | Default class via | Via used by the routers. |
 | `autoroute_width` | table class = mm | {} | Routed width of a class when it must be narrower than the class width (power classes); cleanup widens back. |
 | `widen` | bool | true | Cleanup widens autorouted segments back to the class width where there is room. |
+| `smooth_locked` | bool | false | Cleanup also smooths the jogs of locked copper (pre-routes drawn on a grid); unlocked copper is always smoothed. The new segments stay locked. |
 | `keep_unlocked_copper` | bool | false | Freerouting starts from the unlocked copper of the input instead of removing it first. |
 | `freerouting_jar` | path | ~/.local/share/kicad-pnr/freerouting-2.6.0.jar | Freerouting 2.6 jar. |
 | `java` | path | /usr/lib/jvm/java-25-openjdk-amd64/bin/java | Java 25 binary. |

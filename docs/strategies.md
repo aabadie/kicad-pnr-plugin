@@ -12,9 +12,25 @@
    computes (the box of each problem grown by 3 mm, merged up to 40 x 40 mm; a second round with 8 mm). In a
    window, `pathfinder` stands for the ordered strategies of `routing.repair_strategy`. A window result is kept
    only if the DRC then finds no more errors and fewer errors plus unconnected items; otherwise it is reverted.
-5. **cleanup**: duplicate vias merged, dangling copper removed, off-45 segments fixed, autorouted segments
-   widened back to their class width where there is room (and narrowed back when a custom track_width rule
-   breaks). Locked items are never touched; a DRC-driven round that makes the board worse is undone.
+5. **cleanup**: duplicate vias merged, dangling copper removed, off-45 segments fixed, jogs smoothed, autorouted
+   segments widened back to their class width where there is room (and narrowed back when a custom track_width
+   rule breaks). A DRC-driven round that makes the board worse is undone. Locked items are not touched, with two
+   exceptions: the overhang of a locked segment beyond a junction in its middle (a router joined it there) is
+   trimmed back to the junction, on its free end only, never on the pad side; and with `routing.smooth_locked`
+   locked chains are smoothed like unlocked ones (they stay locked). The acceptance check allows exactly these
+   locked changes.
+   - **Jog smoothing** (stages/smooth.py): grid routers leave chains of 0.1 to 0.3 mm segments that jog left
+     and right. A chain is a run of segments of one net, layer, width and lock state between two junctions
+     (pad, via, branch point, change of width or lock state, arc, or a point in the middle of another segment).
+     It is replaced by one straight segment when its ends are on a 0/45/90-degree line, else by the two
+     segments of one 45-degree bend (both bend orders tried), when the new path keeps the net class clearance
+     (and the isolation distance of the complete nets) to the copper, pads, holes, keep-outs and board edge of
+     the other nets and is not longer than the chain. Otherwise sub-chains are shortcut greedily, longest first.
+     A DRC then checks the custom rules: a chain whose new copper the DRC flags is put back and the pass is
+     redone without it; if the DRC still has more errors or unconnected items, every change is undone. Never on
+     the complete critical nets nor on differential pairs (name ending in _P/_N, +/- or P/N with its partner
+     net present); pad and via positions never move. The report gives the chains simplified and the segments
+     before/after, per net class.
 6. **fill, DRC, accept**: zone fill, final DRC (with schematic parity when the schematic is there) and the
    acceptance checks (locked items unchanged, complete nets untouched, backbone nets connected).
 7. **report and output**.
