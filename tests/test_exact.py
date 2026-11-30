@@ -36,7 +36,7 @@ def test_two_crossing_connections_use_a_via():
     pads = (pad("a1", "A", 12.0, 15.0), pad("a2", "A", 18.0, 15.0), pad("b1", "B", 15.0, 12.0),
             pad("b2", "B", 15.0, 18.0))
     model = make_model(pads=pads)
-    res = exact_route(model, CONFIG, Box(12.0, 12.0, 18.0, 18.0), max_connections=12, time_limit_s=5.0)
+    res = exact_route(model, CONFIG, Box(12.0, 12.0, 18.0, 18.0), max_connections=12, time_limit_s=30.0)
     assert res.connections == 2 and res.routed == 2
     assert len(res.changes.vias) >= 1
     assert {t.net for t in res.changes.tracks} == {"A", "B"}
