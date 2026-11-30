@@ -124,3 +124,17 @@ def test_every_strategy_key_is_validated(tmp_path, text, key):
     (tmp_path / "b.pnr.toml").write_text(text)
     with pytest.raises(ConfigError, match=key):
         load_config(str(tmp_path / "b.kicad_pcb"))
+
+
+def test_pathfinder_memory_key(tmp_path):
+    import pytest
+
+    from kicad_pnr.config import ConfigError, load_config
+
+    toml = tmp_path / "b.pnr.toml"
+    assert load_config(str(tmp_path / "b.kicad_pcb")).routing.pathfinder_memory_mb == 4000
+    toml.write_text("[routing]\npathfinder_memory_mb = 6000\n")
+    assert load_config(str(tmp_path / "b.kicad_pcb"), str(toml)).routing.pathfinder_memory_mb == 6000
+    toml.write_text("[routing]\npathfinder_memory_mb = 0\n")
+    with pytest.raises(ConfigError, match=r"routing\.pathfinder_memory_mb"):
+        load_config(str(tmp_path / "b.kicad_pcb"), str(toml))

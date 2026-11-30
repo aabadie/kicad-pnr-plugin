@@ -30,7 +30,12 @@ routing.pathfinder_threads above 1, the connections of one pass are cut, in thei
 connections of different nets whose terminal boxes (grown by the routing width and clearance) do not overlap; the
 connections of a batch are routed in parallel against the occupancy at the start of the batch, then merged in order.
 The result depends only on the seed, not on the thread count; it can differ from the sequential one (on three F7
-repair windows it did not). The clearance check at the end of each pass runs on the same threads.
+repair windows it did not). The clearance check at the end of each pass runs net by net, in the box of the net's
+cells grown by its clearance distance.
+
+Memory (pf_memory.py): what grows with the nets or the connections is kept sparse (per-net cells) or small (tiles),
+so the peak grows with the window's cells only; a window whose estimated peak is above routing.pathfinder_memory_mb
+is not routed and leaves a "pathfinder not run" note.
 """
 import fnmatch
 import heapq
@@ -51,6 +56,7 @@ from scipy import ndimage
 
 from kicad_pnr.config import PnrConfig
 from kicad_pnr.engines import pathfinder_global as gl
+from kicad_pnr.engines import pf_memory as pm
 from kicad_pnr.engines import splits as sp
 from kicad_pnr.engines.base import EngineResult, RouteJob
 from kicad_pnr.geometry import diff_models
@@ -133,6 +139,8 @@ class PathfinderSettings:
     reference_layer: Mapping[str, str] = field(default_factory=dict)
     # time.monotonic() after which the passes stop and the paths found so far are written (None: no limit)
     deadline: float | None = None
+    # a window whose estimated peak memory is above this (MB) is not routed (routing.pathfinder_memory_mb)
+    memory_mb: float = 4000.0
 
 
 def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> PathfinderSettings:
@@ -161,7 +169,8 @@ def settings_from(model: BoardModel, config: PnrConfig, seed: int) -> Pathfinder
                                   fnmatch.fnmatchcase(n, pat) for pat in config.routing.split_aware_nets)),
                               split_cost=config.routing.split_cost, split_allow_mm=config.routing.split_allow_mm,
                               split_points=config.routing.split_crossings,
-                              reference_layer=dict(config.routing.reference_layer))
+                              reference_layer=dict(config.routing.reference_layer),
+                              memory_mb=float(config.routing.pathfinder_memory_mb))
 
 
 def neck_width(route_width: float, pad_narrow_sides: Iterable[float], min_width: float) -> float:
@@ -570,6 +579,94 @@ class _Router:
         else:
             self.pad_mask(mask_by_layer[L], it, self.layers[L], grow)
 
+    # ---------------------------------------------------------------- masks
+    def free_masks(self, items: list[tuple[object, int | None, str]], task_nets: set[int], net_of_task: list[int],
+                   task_w: list[tuple[float, float]], no_via_in_pad: np.ndarray,
+                   ref_wc: tuple[float, float]) -> tuple[pm.NetMasks, np.ndarray]:
+        """Per net to route: the cells its tracks may use (2, N) and where its vias may not stand (N): the board edge
+        band, the other nets' copper grown by the clearance and the rule areas, per (width, clearance) class. Kept
+        as one pair of masks per class and, per net, the cells where only its own copper blocks the class. Also the
+        passable cells of the reference class (common), for the global routing step."""
+        pcbnew = self.pcbnew
+        s = self.s
+        via_d = s.via_diameter_mm
+        N = self.nx * self.ny
+        out = pm.NetMasks(N)
+        common = np.ones((2, N), dtype=bool)
+        tr = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
+        vi = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
+        own_items: dict[int, list[tuple[object, int | None, str]]] = {nc: [] for nc in task_nets}
+        other_items: list[tuple[object, int | None, str]] = []
+        for x in items:
+            (own_items[x[0].GetNetCode()] if x[0].GetNetCode() in own_items else other_items).append(x)
+        class_of = {nc: task_w[net_of_task.index(nc)] for nc in task_nets}
+        tm = pcbnew.ToMM
+        for (w, c) in sorted(set(task_w)):
+            base_tr = self.hard_masks(w / 2)
+            base_vi = self.hard_masks(via_d / 2)
+            for it, L, kind in other_items:
+                g = max(c, self.clr(it.GetNetname())) + s.delta_hard_mm
+                self.draw_item(base_tr, it, L, kind, g + w / 2)
+                self.draw_item(base_vi, it, L, kind, g + via_d / 2)
+            cnt_tr = np.zeros((2, N), dtype=np.int16)
+            cnt_vi = np.zeros(N, dtype=np.int16)
+            own: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+            for nc in task_nets:
+                box: list[int] | None = None
+                for it, L, kind in own_items[nc]:
+                    g = max(c, self.clr(it.GetNetname())) + s.delta_hard_mm
+                    self.draw_item(tr, it, L, kind, g + w / 2)
+                    self.draw_item(vi, it, L, kind, g + via_d / 2)
+                    bb = it.GetBoundingBox()
+                    m = g + max(w, via_d) / 2 + 2 * s.step_mm
+                    i0, i1, j0, j1 = self.window(tm(bb.GetLeft()) - m, tm(bb.GetTop()) - m, tm(bb.GetRight()) + m,
+                                                 tm(bb.GetBottom()) + m)
+                    if i0 < i1 and j0 < j1:
+                        box = [i0, i1, j0, j1] if box is None else [min(box[0], i0), max(box[1], i1),
+                                                                    min(box[2], j0), max(box[3], j1)]
+                if box is None:
+                    e = np.zeros(0, dtype=np.int32)
+                    own[nc] = (e, e, e)
+                    continue
+                i0, i1, j0, j1 = box
+                win = (slice(j0, j1), slice(i0, i1))
+
+                def cells(m: np.ndarray) -> np.ndarray:
+                    jj, ii = np.nonzero(m)
+                    return ((jj + j0) * self.nx + ii + i0).astype(np.int32)
+
+                own[nc] = (cells(tr[0][win]), cells(tr[1][win]), cells(vi[0][win] | vi[1][win]))
+                for m in (*tr, *vi):
+                    m[win] = False
+                t0, t1, v = own[nc]
+                cnt_tr[0][t0] += 1
+                cnt_tr[1][t1] += 1
+                cnt_vi[v] += 1
+            for z in self.b.Zones():
+                if z.GetIsRuleArea():
+                    for L, layer in enumerate(self.layers):
+                        if z.IsOnLayer(layer):
+                            if z.GetDoNotAllowTracks():
+                                self.poly(base_tr[L], z.Outline())
+                            if z.GetDoNotAllowVias():
+                                self.poly(base_vi[L], z.Outline())
+            blocked = [base_tr[L].ravel() for L in range(2)]
+            base_v = (base_vi[0] | base_vi[1]).ravel()
+            passable = np.stack([~(blocked[L] | (cnt_tr[L] > 0)) for L in range(2)])
+            if (w, c) == ref_wc:
+                common = passable
+            out.add_class((w, c), passable, base_v | (cnt_vi > 0) | no_via_in_pad)
+            for nc in task_nets:
+                if class_of[nc] != (w, c):
+                    continue
+                t0, t1, v = own[nc]
+                open_cells = tuple(t[(cnt_tr[L][t] == 1) & ~blocked[L][t]] for L, t in enumerate((t0, t1)))
+                via_open = v[(cnt_vi[v] == 1) & ~base_v[v] & ~no_via_in_pad[v]]
+                out.add_net(nc, (w, c), open_cells, via_open,
+                            s.net_layer.get(self.b.GetNetInfo().GetNetItem(nc).GetNetname()))
+            del base_tr, base_vi, blocked, base_v, cnt_tr, cnt_vi, own
+        return out, common
+
     # ---------------------------------------------------------------- step 3: PathFinder
     def run(self) -> list[str]:
         pcbnew, tm = self.pcbnew, self.pcbnew.ToMM
@@ -638,65 +735,28 @@ class _Router:
             if kind == "pad" and it.GetAttribute() == pcbnew.PAD_ATTRIB_SMD:
                 self.draw_item(smd, it, L, kind, via_d / 2 + 0.05)
         no_via_in_pad = (smd[0] | smd[1]).ravel()
-        free_by_net: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        del smd
+        items_of: dict[int, list[tuple[object, int | None, str]]] = {}
+        for x in items:
+            items_of.setdefault(x[0].GetNetCode(), []).append(x)
         ref_w, ref_c = s.widths.get("Default", 0.15), self.class_clear.get("Default", 0.15)
         ref_wc = min(set(task_w), key=lambda wc: (abs(wc[0] - ref_w) + abs(wc[1] - ref_c), wc))
-        common = np.ones((2, N), dtype=bool)
-        for (w, c) in sorted(set(task_w)):
-            base_tr = self.hard_masks(w / 2)
-            base_vi = self.hard_masks(via_d / 2)
-            cnt_tr = np.zeros((2, N), dtype=np.int16)
-            cnt_vi = np.zeros(N, dtype=np.int16)
-            own_tr: dict[int, np.ndarray] = {}
-            own_vi: dict[int, np.ndarray] = {}
-            for nc in task_nets:
-                own_tr[nc] = np.zeros((2, N), dtype=bool)
-                own_vi[nc] = np.zeros(N, dtype=bool)
-            for it, L, kind in items:
-                g = max(c, self.clr(it.GetNetname())) + s.delta_hard_mm
-                nc = it.GetNetCode()
-                if nc in task_nets:
-                    tr = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
-                    vi = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
-                    self.draw_item(tr, it, L, kind, g + w / 2)
-                    self.draw_item(vi, it, L, kind, g + via_d / 2)
-                    for Lx in range(2):
-                        own_tr[nc][Lx] |= tr[Lx].ravel()
-                    own_vi[nc] |= vi[0].ravel() | vi[1].ravel()
-                else:
-                    self.draw_item(base_tr, it, L, kind, g + w / 2)
-                    self.draw_item(base_vi, it, L, kind, g + via_d / 2)
-            for nc in task_nets:
-                cnt_tr += own_tr[nc]
-                cnt_vi += own_vi[nc]
-            for z in self.b.Zones():
-                if z.GetIsRuleArea():
-                    for L, layer in enumerate(self.layers):
-                        if z.IsOnLayer(layer):
-                            if z.GetDoNotAllowTracks():
-                                self.poly(base_tr[L], z.Outline())
-                            if z.GetDoNotAllowVias():
-                                self.poly(base_vi[L], z.Outline())
-            base_v = (base_vi[0] | base_vi[1]).ravel()
-            if (w, c) == ref_wc:
-                common = np.stack([~(base_tr[L].ravel() | (cnt_tr[L] > 0)) for L in range(2)])
-            for nc in task_nets:
-                if task_w[net_of_task.index(nc)] != (w, c):
-                    continue
-                passable = np.zeros((2, N), dtype=bool)
-                for L in range(2):
-                    passable[L] = ~(base_tr[L].ravel() | ((cnt_tr[L] - own_tr[nc][L]) > 0))
-                via_block = base_v | ((cnt_vi - own_vi[nc]) > 0) | no_via_in_pad
-                only = s.net_layer.get(self.b.GetNetInfo().GetNetItem(nc).GetNetname())
-                if only is not None:
-                    passable[1 - only] = False
-                    via_block = np.ones_like(via_block)
-                free_by_net[nc] = (passable, via_block)
+        plane_nets = {net_of_task[k] for k, its in enumerate(tasks) if len(its) == 1}
+        est = pm.estimate(self.nx, self.ny, len(task_nets), len(tasks), len(set(task_w)),
+                          len({w for w, _ in task_w}), len(plane_nets), s.threads, s.backend,
+                          any(self.b.GetNetInfo().GetNetItem(nc).GetNetname() in s.split_nets for nc in task_nets))
+        self.log.append(f"pathfinder: memory estimate {est.total_mb:.0f} MB ({est.describe()} MB), budget "
+                        f"{s.memory_mb:.0f} MB")
+        refused = pm.over_budget(est, s.memory_mb)
+        if refused is not None:
+            self.log.append(refused)
+            return self.log
+        free_by_net, common = self.free_masks(items, task_nets, net_of_task, task_w, no_via_in_pad, ref_wc)
         for nc in task_nets:
             ring = np.zeros((self.ny, self.nx), dtype=bool)
             centre = np.zeros((self.ny, self.nx), dtype=bool)
-            for it, L, kind in items:
-                if it.GetNetCode() != nc or L == 1:
+            for it, L, kind in items_of.get(nc, []):
+                if L == 1:
                     continue
                 if kind == "via":
                     drill = tm(it.GetDrillValue())
@@ -709,8 +769,7 @@ class _Router:
                 if kind == "via":
                     self.capsule(centre, cx, cy, cx, cy, 0.06)
             if ring.any():
-                passable, via_block = free_by_net[nc]
-                free_by_net[nc] = (passable, via_block | (ring & ~centre).ravel())
+                free_by_net.add_ring(nc, np.flatnonzero(ring & ~centre))
         srcs = [self.terminal(its[0], task_w[k][0], free_by_net[net_of_task[k]][0]) for k, its in enumerate(tasks)]
         dsts = [self.terminal(its[1], task_w[k][0], free_by_net[net_of_task[k]][0]) if len(its) == 2 else None
                 for k, its in enumerate(tasks)]
@@ -729,8 +788,8 @@ class _Router:
             g = self.plane_goal(planes[nc])
             cu_m = [np.zeros((self.ny, self.nx), dtype=bool) for _ in self.layers]
             joined = joined_of.get(nc) or self.plane_joined(nc, planes[nc])
-            for it, L, kind in items:
-                if it.GetNetCode() == nc and it.m_Uuid.AsString() in joined and self.reachable(it):
+            for it, L, kind in items_of.get(nc, []):
+                if it.m_Uuid.AsString() in joined and self.reachable(it):
                     self.draw_item(cu_m, it, L, kind, 0.0)
             cu = [cu_m[0].ravel(), cu_m[1].ravel()]
             hd = ndimage.distance_transform_edt(~(g | cu[0] | cu[1]).reshape(self.ny, self.nx)).ravel()
@@ -765,7 +824,7 @@ class _Router:
                   net_of_task: list[int], task_w: list[tuple[float, float]],
                   free_by_net: Mapping[int, tuple[np.ndarray, np.ndarray]],
                   goal_of: Mapping[int, tuple[np.ndarray, np.ndarray, list[np.ndarray]]],
-                  order: list[int], corridors: list[np.ndarray | None] | None = None,
+                  order: list[int], corridors: list[gl.Corridor | np.ndarray | None] | None = None,
                   split: sp.SplitMap | None = None, aware: set[int] | None = None
                   ) -> tuple[list[list[tuple[int, int]] | None], dict[str, object]]:
         """The negotiated-congestion passes over the connections (cell grid only, no board): their paths and the
@@ -782,8 +841,11 @@ class _Router:
         via_d, via_drill = s.via_diameter_mm, s.via_drill_mm
         widths = sorted({w for w, _ in task_w})
         net_w = {nc: task_w[net_of_task.index(nc)][0] for nc in task_nets}
-        center = {nc: np.zeros((2, N), dtype=bool) for nc in task_nets}
-        vias = {nc: np.zeros(N, dtype=bool) for nc in task_nets}
+        net_wc = {nc: task_w[net_of_task.index(nc)] for nc in task_nets}
+        none = np.zeros(0, dtype=np.int64)
+        # per net: its track cells per layer and its via cells (sorted cell indices, never full-grid masks)
+        center: dict[int, tuple[np.ndarray, np.ndarray]] = {nc: (none, none) for nc in task_nets}
+        vias: dict[int, np.ndarray] = {nc: none for nc in task_nets}
         cnt_c = {w: np.zeros((2, N), dtype=np.int16) for w in widths}
         cnt_v = np.zeros(N, dtype=np.int16)
         hist = np.zeros((2, N), dtype=np.float64)
@@ -793,6 +855,7 @@ class _Router:
         hole_r = (via_drill + s.hole_gap_mm) / s.step_mm
         hole_disk = disk(hole_r)
         parallel = s.backend == "rust" and s.threads > 1
+        chunk = 2 * s.threads
         boxes: tuple[int | None, ...] = (60, 150, None)
         corridor = list(corridors) if corridors is not None else [None] * n_tasks
         fallbacks: list[int] = []
@@ -806,36 +869,40 @@ class _Router:
         def split_of(k: int) -> np.ndarray | None:
             return split_cost if is_aware[k] else None
 
+        def occupy(nc: int, sign: int) -> None:
+            wn = net_w[nc]
+            for L in range(2):
+                cnt_c[wn][L][center[nc][L]] += sign
+            cnt_v[vias[nc]] += sign
+
         def rip(k: int) -> None:
             """Removes connection k from the occupancy."""
-            nonlocal cnt_v
-            nc = net_of_task[k]
-            wn = net_w[nc]
-            cnt_c[wn] -= center[nc]
-            cnt_v -= vias[nc]
-            paths[k] = None
-            center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
-            cnt_c[wn] += center[nc]
-            cnt_v += vias[nc]
+            place(k, None)
 
         def place(k: int, path: list[tuple[int, int]] | None) -> None:
-            """Adds the new path of connection k to the occupancy."""
-            nonlocal cnt_v
+            """Sets the path of connection k (None: none) in the occupancy."""
             nc = net_of_task[k]
-            wn = net_w[nc]
+            occupy(nc, -1)
             paths[k] = path
-            cnt_c[wn] -= center[nc]
-            cnt_v -= vias[nc]
-            center[nc], vias[nc] = self.occupation(nc, paths, net_of_task)
-            cnt_c[wn] += center[nc]
-            cnt_v += vias[nc]
+            t0, t1, v = self.occupation(nc, paths, net_of_task)
+            center[nc], vias[nc] = (t0, t1), v
+            occupy(nc, 1)
 
-        def others_of(k: int) -> tuple[dict[float, np.ndarray], np.ndarray, float, float]:
-            """The other nets' copper (per width) and vias seen by connection k, with its width and clearance."""
+        def others_of(k: int, cc: Mapping[float, np.ndarray] | None = None, cv: np.ndarray | None = None
+                      ) -> tuple[dict[float, np.ndarray], np.ndarray, float, float]:
+            """The other nets' copper (per width) and vias seen by connection k, with its width and clearance; cc
+            and cv: the use counts to read (default: the present ones)."""
+            cc = cnt_c if cc is None else cc
+            cv = cnt_v if cv is None else cv
             nc = net_of_task[k]
             wn = net_w[nc]
             w, c = task_w[k]
-            return {wo: (cnt_c[wo] - (center[nc] if wo == wn else 0)) for wo in widths}, cnt_v - vias[nc], w, c
+            own = cc[wn].copy()
+            for L in range(2):
+                own[L][center[nc][L]] -= 1
+            ov = cv.copy()
+            ov[vias[nc]] -= 1
+            return {wo: (own if wo == wn else cc[wo]) for wo in widths}, ov, w, c
 
         def costs(k: int) -> tuple[np.ndarray, np.ndarray]:
             """Cells too close to the other nets' copper, for a track and for a via of connection k."""
@@ -845,16 +912,19 @@ class _Router:
             """Passable cells and via block of connection k, its own vias' holes kept apart."""
             nc = net_of_task[k]
             passable, vi_block = free_by_net[nc]
-            if corridor[k] is not None:
-                passable = passable & corridor[k][None, :]
+            cor = corridor[k]
+            if cor is not None:
+                passable = passable & (cor.cells() if isinstance(cor, gl.Corridor) else cor)[None, :]
             if forbid and is_aware[k]:
                 passable = passable & ~split.mask
-            if vias[nc].any():
+            if len(vias[nc]):
+                own_v = np.zeros(N, dtype=bool)
+                own_v[vias[nc]] = True
                 if s.backend == "rust":
-                    near_own = load_pfcore().dilate_disk(self.nx, self.ny, vias[nc], hole_r)
+                    near_own = load_pfcore().dilate_disk(self.nx, self.ny, own_v, hole_r)
                 else:
-                    near_own = ndimage.binary_dilation(vias[nc].reshape(self.ny, self.nx), structure=hole_disk).ravel()
-                vi_block = vi_block | (near_own & ~vias[nc])
+                    near_own = ndimage.binary_dilation(own_v.reshape(self.ny, self.nx), structure=hole_disk).ravel()
+                vi_block = vi_block | (near_own & ~own_v)
             return passable, vi_block
 
         def search_in(k: int, conf_t: np.ndarray, conf_v: np.ndarray) -> list[tuple[int, int]] | None:
@@ -902,44 +972,57 @@ class _Router:
                 for batch in batches:
                     if out_of_time():
                         break
-                    conf = load_pfcore().conflicts_batch(
-                        self.nx, self.ny, [self.conflict_job(*others_of(k)) for k in batch], s.step_mm, s.threads)
-                    for k in batch:
-                        rip(k)
-                    jobs = []
-                    for k, (conf_t, conf_v) in zip(batch, conf):
-                        passable, vi_block = free(k)
-                        plane = goal_of.get(net_of_task[k]) if dsts[k] is None else None
-                        jobs.append(_job(srcs[k], dsts[k], conf_t, conf_v, passable, vi_block, plane))
-                    found = load_pfcore().astar_batch(self.nx, self.ny, jobs, hist, float(pfac), s.bend, s.via_cost,
-                                                      list(boxes), s.threads, split_cost,
-                                                      [is_aware[k] for k in batch] if split_cost is not None else None)
-                    for k, path, (conf_t, conf_v) in zip(batch, found, conf):
-                        if path is None and corridor[k] is not None:
-                            path = search_in(k, conf_t, conf_v)
+                    # The batch sees the occupancy at its start; it is searched in chunks of 2 x threads jobs (the
+                    # full-grid arrays of a job live only during its chunk) and placed once all are searched.
+                    snap_c: Mapping[float, np.ndarray] = cnt_c
+                    snap_v = cnt_v
+                    if len(batch) > chunk:
+                        snap_c = {w: a.copy() for w, a in cnt_c.items()}
+                        snap_v = cnt_v.copy()
+                    found_all: list[list[tuple[int, int]] | None] = []
+                    for q in range(0, len(batch), chunk):
+                        part = batch[q:q + chunk]
+                        conf = load_pfcore().conflicts_batch(
+                            self.nx, self.ny, [self.conflict_job(*others_of(k, snap_c, snap_v)) for k in part],
+                            s.step_mm, s.threads)
+                        for k in part:
+                            rip(k)
+                        jobs = []
+                        for k, (conf_t, conf_v) in zip(part, conf):
+                            passable, vi_block = free(k)
+                            plane = goal_of.get(net_of_task[k]) if dsts[k] is None else None
+                            jobs.append(_job(srcs[k], dsts[k], conf_t, conf_v, passable, vi_block, plane))
+                        found = load_pfcore().astar_batch(self.nx, self.ny, jobs, hist, float(pfac), s.bend,
+                                                          s.via_cost, list(boxes), s.threads, split_cost,
+                                                          [is_aware[k] for k in part] if split_cost is not None
+                                                          else None)
+                        del jobs
+                        for k, path, (conf_t, conf_v) in zip(part, found, conf):
+                            if path is None and corridor[k] is not None:
+                                path = search_in(k, conf_t, conf_v)
+                            found_all.append(path)
+                        del conf
+                    del snap_c, snap_v
+                    for k, path in zip(batch, found_all):
                         place(k, path)
             bad = set()
             n_conf = 0
             hot = np.zeros(N, dtype=bool)
-            nets = list(task_nets)
-            check = [others_of(net_of_task.index(nc)) for nc in nets]
-            if s.backend == "rust":
-                confs = load_pfcore().conflicts_batch(self.nx, self.ny, [self.conflict_job(*a) for a in check],
-                                                      s.step_mm, s.threads)
-            else:
-                confs = [conflicts(*a) for a in check]
-            conf_of: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-            for nc, (conf_t, conf_v) in zip(nets, confs):
-                hit_t = conf_t & center[nc]
-                hit_v = conf_v & vias[nc]
-                n = int(hit_t.sum() + hit_v.sum())
+            conf_of: dict[int, tuple[set[int], set[int], set[int]]] = {}
+            for nc in task_nets:
+                h0, h1, hv = self.net_conflicts(center[nc], vias[nc], net_w[nc], net_wc[nc], cnt_c, cnt_v)
+                n = len(h0) + len(h1) + len(hv)
                 if n:
                     bad.add(nc)
                     n_conf += n
-                    conf_of[nc] = (hit_t, hit_v)
-                    hist += s.hf * hit_t
-                    hist += s.hf * hit_v[None, :]
-                    hot |= hit_t[0] | hit_t[1] | hit_v
+                    conf_of[nc] = (set(h0.tolist()), set(h1.tolist()), set(hv.tolist()))
+                    hist[0][h0] += s.hf
+                    hist[1][h1] += s.hf
+                    hist[0][hv] += s.hf
+                    hist[1][hv] += s.hf
+                    hot[h0] = True
+                    hot[h1] = True
+                    hot[hv] = True
             unrouted = [k for k in range(n_tasks) if paths[k] is None]
             self.log.append(f"pathfinder: iteration {it_no}: conflicting cells {n_conf} in {len(bad)} nets, "
                             f"unrouted {len(unrouted)}, pfac {pfac:.2f}")
@@ -959,7 +1042,7 @@ class _Router:
                 to_route = [k for k in order if paths[k] is None
                             or self.path_hits(paths[k], conf_of.get(net_of_task[k]), hot2)]
             else:
-                near = {nc for nc in task_nets if bool(((center[nc][0] | center[nc][1]) & hot2).any())}
+                near = {nc for nc in task_nets if bool(hot2[center[nc][0]].any() or hot2[center[nc][1]].any())}
                 to_route = [k for k in order if net_of_task[k] in bad or net_of_task[k] in near or paths[k] is None]
             for k in to_route:
                 if corridor[k] is not None and sum(k in r for r in routed) > CORRIDOR_PASSES:
@@ -976,10 +1059,47 @@ class _Router:
                                     "fallbacks": fallbacks, "released": released}
         return paths, stats
 
+    def net_conflicts(self, cen: tuple[np.ndarray, np.ndarray], via: np.ndarray, wn: float,
+                      wc: tuple[float, float], cnt_c: Mapping[float, np.ndarray], cnt_v: np.ndarray
+                      ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The cells of one net (tracks per layer cen, vias via, routed width wn, class wc) too close to the other
+        nets' copper: conflicts() restricted to the box of the net's cells grown by the largest clearance distance,
+        which gives the same cells as on the whole grid (no copper farther than that distance counts)."""
+        allc = np.concatenate([cen[0], cen[1], via])
+        if not len(allc):
+            return cen[0], cen[1], via
+        nx, ny = self.nx, self.ny
+        w, c = wc
+        delta, via_d = self.s.delta_mm, self.s.via_diameter_mm
+        reach = max([w / 2 + via_d / 2 + c + delta, via_d + c + delta]
+                    + [max(w, via_d) / 2 + wo / 2 + c + delta for wo in cnt_c])
+        i0, j0, i1, j1 = pm.crop_box(allc, nx, ny, pm.grow_cells(reach, self.s.step_mm))
+        cw, ch = i1 - i0, j1 - j0
+
+        def local(cells: np.ndarray) -> np.ndarray:
+            return (cells // nx - j0) * cw + (cells % nx - i0)
+
+        others: dict[float, np.ndarray] = {}
+        for wo, a in cnt_c.items():
+            crop = np.ascontiguousarray(a.reshape(2, ny, nx)[:, j0:j1, i0:i1].reshape(2, cw * ch))
+            if wo == wn:
+                crop[0][local(cen[0])] -= 1
+                crop[1][local(cen[1])] -= 1
+            others[wo] = crop
+        ov = np.ascontiguousarray(cnt_v.reshape(ny, nx)[j0:j1, i0:i1].ravel())
+        ov[local(via)] -= 1
+        if self.s.backend == "rust":
+            conf_t, conf_v = load_pfcore().conflicts(cw, ch, *self.conflict_job(others, ov, w, c), self.s.step_mm)
+        else:
+            conf_t, conf_v = _conflicts(cw, ch, self.s.step_mm, delta, via_d, others, ov, w, c)
+        lv = local(via)
+        return (cen[0][conf_t[0][local(cen[0])]], cen[1][conf_t[1][local(cen[1])]],
+                via[conf_v[lv]])
+
     def corridors(self, srcs: list[dict[int, np.ndarray]], dsts: list[dict[int, np.ndarray] | None],
                   net_of_task: list[int], order: list[int], common: np.ndarray,
                   pitch_mm: float, split: sp.SplitMap | None = None,
-                  aware: set[int] | None = None) -> list[np.ndarray | None]:
+                  aware: set[int] | None = None) -> list[gl.Corridor | None]:
         """Global routing on tiles (pathfinder_global): the corridor of every connection, None for a plane drop or
         a connection without a tile path. common: the cells passable for the reference class, pitch_mm its track
         width plus clearance. The connections of the nets in aware pay s.split_cost (in tile steps) on the tile
@@ -1003,67 +1123,53 @@ class _Router:
                                      s.iterations, pen, flags)
         self.log.append(f"pathfinder: global routing on {g.tx_n} x {g.ty_n} tiles of {t} cells: {st['passes']} "
                         f"passes, overflow {st['overflow']}")
-        return [None if tp is None else gl.corridor(g, tp) for tp in tpaths]
+        return [None if tp is None else gl.corridor_of(g, tp) for tp in tpaths]
 
-    def path_hits(self, path: list[tuple[int, int]], hits: tuple[np.ndarray, np.ndarray] | None,
+    def path_hits(self, path: list[tuple[int, int]], hits: tuple[set[int], set[int], set[int]] | None,
                   hot2: np.ndarray) -> bool:
-        """True when this path (one connection) uses a conflicting cell of its net (hits: the track and via cells in
-        conflict) or passes within the near-conflict distance (hot2) of a conflict."""
+        """True when this path (one connection) uses a conflicting cell of its net (hits: the track cells per layer
+        and the via cells in conflict) or passes within the near-conflict distance (hot2) of a conflict."""
         cells = np.array([c for c, _ in path], dtype=np.int64)
         if hot2[cells].any():
             return True
         if hits is None:
             return False
-        hit_t, hit_v = hits
+        h0, h1, hv = hits
         for i, (c, L) in enumerate(path):
             is_via = L == 2 or (i > 0 and path[i - 1][1] != L)
             if is_via:
-                if hit_v[c] or hit_t[0][c] or hit_t[1][c]:
+                if c in hv or c in h0 or c in h1:
                     return True
-            elif hit_t[L][c]:
+            elif c in (h0, h1)[L]:
                 return True
         return False
+
     def occupation(self, nc: int, paths: list[list[tuple[int, int]] | None],
-                   net_of_task: list[int]) -> tuple[np.ndarray, np.ndarray]:
-        cen = np.zeros((2, self.nx * self.ny), dtype=bool)
-        via = np.zeros(self.nx * self.ny, dtype=bool)
+                   net_of_task: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The cells of net nc's paths: track cells of F.Cu and of B.Cu (a via counts on both) and via cells,
+        sorted."""
+        cen: tuple[set[int], set[int]] = (set(), set())
+        via: set[int] = set()
         for k, p in enumerate(paths):
             if p is None or net_of_task[k] != nc:
                 continue
             for i, (c, L) in enumerate(p):
-                if L == 2:
-                    via[c] = True
-                    cen[0][c] = True
-                    cen[1][c] = True
-                    continue
-                cen[L][c] = True
-                if i > 0 and p[i - 1][1] != L:
-                    via[c] = True
-                    cen[0][c] = True
-                    cen[1][c] = True
-        return cen, via
+                if L == 2 or (i > 0 and p[i - 1][1] != L):
+                    via.add(c)
+                    cen[0].add(c)
+                    cen[1].add(c)
+                else:
+                    cen[L].add(c)
+
+        def arr(x: set[int]) -> np.ndarray:
+            return np.array(sorted(x), dtype=np.int64)
+
+        return arr(cen[0]), arr(cen[1]), arr(via)
 
     def conflicts(self, others: dict[float, np.ndarray], ov: np.ndarray, w: float,
                   c: float) -> tuple[np.ndarray, np.ndarray]:
         """Cells where a track (per layer) or a via of this net would be too close to another net's copper."""
-        sh = (self.ny, self.nx)
-        N = self.nx * self.ny
-        st, delta, via_d = self.s.step_mm, self.s.delta_mm, self.s.via_diameter_mm
-        conf_t = np.zeros((2, N), dtype=bool)
-        conf_v = np.zeros(N, dtype=bool)
-        for wo, oc in others.items():
-            for L in range(2):
-                occ = (oc[L] > 0)
-                if not occ.any():
-                    continue
-                d = ndimage.distance_transform_edt(~occ.reshape(sh)).ravel() * st
-                conf_t[L] |= d < w / 2 + wo / 2 + c + delta
-                conf_v |= d < via_d / 2 + wo / 2 + c + delta
-        if (ov > 0).any():
-            d_v = ndimage.distance_transform_edt(~(ov > 0).reshape(sh)).ravel() * st
-            conf_t |= (d_v < w / 2 + via_d / 2 + c + delta)[None, :]
-            conf_v |= d_v < via_d + c + delta
-        return conf_t, conf_v
+        return _conflicts(self.nx, self.ny, self.s.step_mm, self.s.delta_mm, self.s.via_diameter_mm, others, ov, w, c)
 
     def task_box(self, src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, wc: tuple[float, float],
                  via_d: float) -> tuple[int, int, int, int]:
@@ -1317,6 +1423,29 @@ def batches_of(order: list[int], net_of_task: list[int],
     return batches
 
 
+def _conflicts(nx: int, ny: int, st: float, delta: float, via_d: float, others: Mapping[float, np.ndarray],
+               ov: np.ndarray, w: float, c: float) -> tuple[np.ndarray, np.ndarray]:
+    """Cells of an nx x ny grid where a track (per layer) or a via of width w and clearance c would be too close to
+    the copper counted in others (per width) and ov (vias)."""
+    sh = (ny, nx)
+    N = nx * ny
+    conf_t = np.zeros((2, N), dtype=bool)
+    conf_v = np.zeros(N, dtype=bool)
+    for wo, oc in others.items():
+        for L in range(2):
+            occ = (oc[L] > 0)
+            if not occ.any():
+                continue
+            d = ndimage.distance_transform_edt(~occ.reshape(sh)).ravel() * st
+            conf_t[L] |= d < w / 2 + wo / 2 + c + delta
+            conf_v |= d < via_d / 2 + wo / 2 + c + delta
+    if (ov > 0).any():
+        d_v = ndimage.distance_transform_edt(~(ov > 0).reshape(sh)).ravel() * st
+        conf_t |= (d_v < w / 2 + via_d / 2 + c + delta)[None, :]
+        conf_v |= d_v < via_d + c + delta
+    return conf_t, conf_v
+
+
 def _job(src: dict[int, np.ndarray], dst: dict[int, np.ndarray] | None, conf_t: np.ndarray, conf_v: np.ndarray,
          passable: np.ndarray, via_block: np.ndarray,
          plane: tuple[np.ndarray, np.ndarray, list[np.ndarray]] | None) -> tuple[object, ...]:
@@ -1379,6 +1508,9 @@ class PathfinderEngine:
         log_path = os.path.join(work, f"window{n}.log")
         with open(log_path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(log) + "\n")
+        refused = [line for line in log if line.startswith("pathfinder not run")]
+        if refused:
+            return EngineResult(ChangeSet(), time.monotonic() - start, (log_path,), tuple(refused))
         changes, missing = diff_models(job.model, read_board(copy))
         notes = tuple(line for line in log
                       if "still unrouted" in line or "connections written" in line or "not converged" in line)

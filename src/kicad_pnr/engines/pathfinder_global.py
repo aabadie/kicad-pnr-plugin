@@ -242,12 +242,36 @@ def global_route(g: TileGrid, terminals: list[tuple[list[int], list[int]] | None
     return paths, {"passes": done, "overflow": over}
 
 
-def corridor(g: TileGrid, path: list[int]) -> np.ndarray:
-    """Cells (nx * ny, both layers alike) of the tiles of a node path grown by one tile."""
+@dataclass(frozen=True)
+class Corridor:
+    """The corridor of one connection kept as its tiles (ty_n, tx_n): the cells are built only when searched."""
+    nx: int
+    ny: int
+    t: int
+    tiles: np.ndarray
+
+    def cells(self) -> np.ndarray:
+        """Cells (nx * ny, both layers alike) inside the corridor."""
+        return np.repeat(np.repeat(self.tiles, self.t, axis=0), self.t, axis=1)[:self.ny, :self.nx].ravel()
+
+    def __getitem__(self, cell: int) -> bool:
+        j, i = divmod(int(cell), self.nx)
+        return bool(self.tiles[j // self.t, i // self.t])
+
+    def all(self) -> bool:
+        return bool(self.tiles.all())
+
+
+def corridor_of(g: TileGrid, path: list[int]) -> Corridor:
+    """The tiles of a node path grown by one tile."""
     tiles = g.tx_n * g.ty_n
     tm = np.zeros((g.ty_n, g.tx_n), dtype=bool)
     for n in path:
         ty, tx = divmod(n % tiles, g.tx_n)
         tm[max(0, ty - 1):ty + 2, max(0, tx - 1):tx + 2] = True
-    cells = np.repeat(np.repeat(tm, g.t, axis=0), g.t, axis=1)[:g.ny, :g.nx]
-    return cells.ravel()
+    return Corridor(g.nx, g.ny, g.t, tm)
+
+
+def corridor(g: TileGrid, path: list[int]) -> np.ndarray:
+    """Cells (nx * ny, both layers alike) of the tiles of a node path grown by one tile."""
+    return corridor_of(g, path).cells()

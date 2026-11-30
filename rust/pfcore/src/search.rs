@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::pyhypot::hypot;
 
@@ -85,6 +85,56 @@ thread_local! {
 }
 
 const NO_PARENT: u32 = u32::MAX;
+/// Above this many states (cells x 19) a search keeps its states in a hash map instead of the per-thread dense
+/// buffers (16 bytes per state, kept between calls): 128 MB per thread at most.
+const DENSE_STATES: usize = 1 << 23;
+
+/// The best cost and parent of each visited state.
+trait States {
+    fn get(&self, k: usize) -> f64;
+    fn set(&mut self, k: usize, g: f64, parent: u32);
+    fn parent(&self, k: usize) -> u32;
+}
+
+struct Dense<'b> {
+    stamp: &'b mut Vec<u32>,
+    best: &'b mut Vec<f64>,
+    came: &'b mut Vec<u32>,
+    gen: u32,
+}
+
+impl States for Dense<'_> {
+    #[inline]
+    fn get(&self, k: usize) -> f64 {
+        if self.stamp[k] == self.gen { self.best[k] } else { INF }
+    }
+    #[inline]
+    fn set(&mut self, k: usize, g: f64, parent: u32) {
+        self.stamp[k] = self.gen;
+        self.best[k] = g;
+        self.came[k] = parent;
+    }
+    #[inline]
+    fn parent(&self, k: usize) -> u32 {
+        if self.stamp[k] == self.gen { self.came[k] } else { NO_PARENT }
+    }
+}
+
+struct Sparse {
+    map: HashMap<usize, (f64, u32)>,
+}
+
+impl States for Sparse {
+    fn get(&self, k: usize) -> f64 {
+        self.map.get(&k).map_or(INF, |v| v.0)
+    }
+    fn set(&mut self, k: usize, g: f64, parent: u32) {
+        self.map.insert(k, (g, parent));
+    }
+    fn parent(&self, k: usize) -> u32 {
+        self.map.get(&k).map_or(NO_PARENT, |v| v.1)
+    }
+}
 
 #[inline]
 fn key(c: usize, l: u8, d: i8) -> usize {
@@ -204,38 +254,18 @@ pub fn astar(
     };
     let has_pgoal = dst.is_none() && plane.is_some();
 
-    BUF.with(|cell| {
-        let mut b = cell.borrow_mut();
-        let size = n * (2 * ND + 1);
-        if b.stamp.len() < size {
-            b.stamp.resize(size, 0);
-            b.best.resize(size, INF);
-            b.came.resize(size, NO_PARENT);
-        }
-        b.gen = b.gen.wrapping_add(1);
-        if b.gen == 0 {
-            b.stamp.iter_mut().for_each(|s| *s = 0);
-            b.gen = 1;
-        }
-        let gen = b.gen;
-        b.heap.clear();
-        let Buffers { stamp, best, came, heap, .. } = &mut *b;
-        let get = |stamp: &Vec<u32>, best: &Vec<f64>, k: usize| -> f64 {
-            if stamp[k] == gen { best[k] } else { INF }
-        };
+    let size = n * (2 * ND + 1);
+    let run = |st: &mut dyn States, heap: &mut BinaryHeap<Item>| -> Option<Vec<usize>> {
         for &(c, l) in src {
             let lc = local(c);
-            let k = key(lc, l, -1);
-            stamp[k] = gen;
-            best[k] = 0.0;
-            came[k] = NO_PARENT;
+            st.set(key(lc, l, -1), 0.0, NO_PARENT);
             heap.push(Item { f: h(lc), g: 0.0, c: lc, l, d: -1 });
         }
         let mut end: Option<usize> = None;
         while let Some(it) = heap.pop() {
             let (c, l, d, gg) = (it.c, it.l, it.d, it.g);
             let k = key(c, l, d);
-            if gg > get(stamp, best, k) {
+            if gg > st.get(k) {
                 continue;
             }
             if l == 2 || goal[l as usize][c] {
@@ -243,10 +273,8 @@ pub fn astar(
                 break;
             }
             let mut relax = |nk: usize, ng: f64, f: f64, c2: usize, l2: u8, d2: i8, heap: &mut BinaryHeap<Item>| {
-                if ng < get(stamp, best, nk) {
-                    stamp[nk] = gen;
-                    best[nk] = ng;
-                    came[nk] = k as u32;
+                if ng < st.get(nk) {
+                    st.set(nk, ng, k as u32);
                     heap.push(Item { f, g: ng, c: c2, l: l2, d: d2 });
                 }
             };
@@ -288,21 +316,46 @@ pub fn astar(
         let end = end?;
         let mut out = vec![end];
         loop {
-            let k = *out.last().unwrap();
-            let parent = if stamp[k] == gen { came[k] } else { NO_PARENT };
+            let parent = st.parent(*out.last().unwrap());
             if parent == NO_PARENT {
                 break;
             }
             out.push(parent as usize);
         }
         out.reverse();
-        Some(
-            out.into_iter()
-                .map(|k| {
-                    let (c, l, _) = unkey(k);
-                    (glob(c), l)
-                })
-                .collect(),
-        )
-    })
+        Some(out)
+    };
+    let keys = if size <= DENSE_STATES {
+        BUF.with(|cell| {
+            let mut b = cell.borrow_mut();
+            if b.stamp.len() < size {
+                b.stamp.resize(size, 0);
+                b.best.resize(size, INF);
+                b.came.resize(size, NO_PARENT);
+            }
+            b.gen = b.gen.wrapping_add(1);
+            if b.gen == 0 {
+                b.stamp.iter_mut().for_each(|s| *s = 0);
+                b.gen = 1;
+            }
+            let gen = b.gen;
+            b.heap.clear();
+            let Buffers { stamp, best, came, heap, .. } = &mut *b;
+            let mut st = Dense { stamp, best, came, gen };
+            run(&mut st, heap)
+        })
+    } else {
+        // A search on a large grid (a whole board) keeps only the states it visits.
+        let mut st = Sparse { map: HashMap::new() };
+        run(&mut st, &mut BinaryHeap::new())
+    };
+    Some(
+        keys?
+            .into_iter()
+            .map(|k| {
+                let (c, l, _) = unkey(k);
+                (glob(c), l)
+            })
+            .collect(),
+    )
 }

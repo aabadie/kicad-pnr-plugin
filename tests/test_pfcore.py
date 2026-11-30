@@ -260,3 +260,15 @@ def test_conflicts_batch_returns_what_the_single_calls_return():
     for threads in (1, 3):
         got = pf.load_pfcore().conflicts_batch(nx, ny, [r.conflict_job(*case) for case in cases], 0.1, threads)
         assert all(np.array_equal(gt, wt) and np.array_equal(gv, wv) for (gt, gv), (wt, wv) in zip(got, want))
+
+
+def test_a_whole_grid_search_above_the_dense_buffers_gives_the_python_path():
+    """500 x 500 cells x 19 states is above the dense per-thread buffers: the rust search keeps its states in a hash
+    map, with the same path."""
+    g = Grid(500, 500)
+    rnd = np.random.default_rng(3)
+    g.hist[:] = rnd.random((2, g.nx * g.ny)) * 2
+    for j in range(0, 480):
+        g.passable[0][g.cell(250, j)] = False
+    path = _both(g, {0: _cells(g.cell(20, 30))}, {0: _cells(g.cell(470, 60))}, box=None)
+    assert path is not None and path[-1] == (g.cell(470, 60), 0)

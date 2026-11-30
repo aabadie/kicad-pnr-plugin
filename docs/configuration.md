@@ -34,6 +34,7 @@ key (for example `routing.grid`), and the run stops with exit code 2.
 | `pathfinder_reroute` | "net" or "connection" | "net" | Which connections a negotiation pass re-routes: every connection of a net in conflict, or only the connections whose own path is in conflict. |
 | `pathfinder_global_tile_mm` | number >= 0 | 0 (off) | Global routing on tiles of this side before the detailed passes. |
 | `pathfinder_global_min_mm` | number >= 0 | 20 | Global routing only for windows larger than this on both sides. |
+| `pathfinder_memory_mb` | positive integer | 4000 | Memory budget of one PathFinder window: a window (or whole board) whose estimated peak is above it is not routed, with a note `pathfinder not run: estimated peak ...` (see strategies, PathFinder memory). |
 | `repair_strategy` | list of "pathfinder", "exact" | ["pathfinder"] | Strategies tried in turn on each repair window. |
 | `repair_exact_max_connections` | positive integer | 12 | The exact solver leaves windows with more missing connections alone. |
 | `repair_exact_time_limit_s` | positive number | 60 | HiGHS time limit per window (the best solution found is used). |

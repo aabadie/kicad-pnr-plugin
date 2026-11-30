@@ -63,6 +63,9 @@ class RoutingSettings:
     # pathfinder_reroute = "net", and 38 passes (68 s instead of 79 s) with "connection".
     pathfinder_global_tile_mm: float = 0.0
     pathfinder_global_min_mm: float = 20.0
+    # Memory budget of one PathFinder window (MB): a window (or a whole board) whose estimated peak is above it is
+    # not routed, with a note, instead of growing until the kernel stops it (engines/pf_memory.py).
+    pathfinder_memory_mb: int = 4000
     # Strategies tried in turn on each repair window in place of "pathfinder" in run.engines: "pathfinder" (the
     # negotiated A*) and "exact" (0/1 multi-commodity flow solved by HiGHS, engines/exact.py), the latter only for
     # windows of at most repair_exact_max_connections missing connections, within repair_exact_time_limit_s.
@@ -354,7 +357,8 @@ ROUTING_KEYS: dict[str, Check] = {
     "freerouting_timeout_min": _positive_int, "freerouting_optimizer": _boolean, "net_layers": _net_layers,
     "pathfinder_backend": _backend, "pathfinder_threads": _positive_int,
     "pathfinder_reroute": _reroute, "pathfinder_global_tile_mm": _nonnegative_number,
-    "pathfinder_global_min_mm": _nonnegative_number, "repair_strategy": _strategies,
+    "pathfinder_global_min_mm": _nonnegative_number, "pathfinder_memory_mb": _positive_int,
+    "repair_strategy": _strategies,
     "repair_exact_max_connections": _positive_int, "repair_exact_time_limit_s": _positive_number,
     "split_aware_nets": _texts, "split_crossings": _points, "split_cost": _split_cost,
     "split_allow_mm": _nonnegative_number, "reference_layer": _reference_layers, "split_reroute": _boolean,

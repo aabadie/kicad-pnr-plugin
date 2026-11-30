@@ -86,6 +86,25 @@ free parts coloured by block). Exit code 0 when no rule is broken, 1 otherwise.
 Not yet: detailed placement by annealing, routability loop with the tile global router, tidy pass, enclosure
 openings (fit.py), outline polygons (the outline is the box of Edge.Cuts).
 
+## PathFinder memory
+
+Every array that is not a single full grid is kept sparse or small, so the peak of a window grows with its cells,
+not with its nets times its cells (engines/pf_memory.py):
+- passable cells and via blocks: one pair of masks per (width, clearance) class, plus per net the few cells where
+  only its own copper blocks the class; the per-net arrays are built on demand (`NetMasks`).
+- occupancy: per net, the sorted cell indices of its tracks (per layer) and vias, never full-grid masks.
+- end-of-pass clearance check: net by net, in the box of the net's cells grown by its largest clearance distance
+  (same cells as on the whole grid).
+- parallel batches (rust, threads > 1): searched in chunks of 2 x threads jobs against a copy of the use counts
+  taken at the start of the batch, then placed: same paths as one batch at once.
+- global-routing corridors: kept as tiles, expanded to cells only for the search that uses them.
+- rust A*: dense per-thread state buffers up to 2^23 states (128 MB), a hash map of the visited states above (a
+  whole-board search).
+Before the masks are built, the child estimates the peak (cells, layers, nets, connections, classes, widths, plane
+nets, threads, backend, split map) and refuses the window with `pathfinder not run: estimated peak ...` when it is
+above `routing.pathfinder_memory_mb` (default 4000); the engine then returns no change. The estimate is meant to be
+an upper bound; it is logged in the window log (`pathfinder: memory estimate`).
+
 ## Measured numbers (F7 board, 4 layers, 160 x 110 mm, KSZ9563 0.4 mm QFN-64)
 
 - Full run (Freerouting with early stop, rust repair, cleanup, DRC): about 6 minutes.
