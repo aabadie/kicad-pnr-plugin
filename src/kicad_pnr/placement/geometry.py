@@ -1,7 +1,7 @@
 """Placement geometry: quarter-turn rotations of footprints, rectangles, segments, and rigid block moves.
 
 Board mm, y down. Rotations are counter-clockwise on screen, as KiCad footprint orientations, multiples of 90 degrees
-(the F7 generator's place.py and blocks.py).
+(taken from a board generator's placement scripts).
 """
 import math
 from dataclasses import dataclass

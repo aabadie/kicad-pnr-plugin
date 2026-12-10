@@ -43,7 +43,7 @@ def test_estimate_counts_threads_planes_classes_and_split():
     assert _est(nx=1500, ny=1500, split=True).parts_mb["grid"] > e.parts_mb["grid"]
 
 
-def test_whole_f7_board_estimate_fits_the_default_budget():
+def test_whole_reference_board_estimate_fits_the_default_budget():
     e = pm.estimate(nx=1551, ny=1511, nets=400, connections=1500, classes=4, widths=3, plane_nets=8, threads=1,
                     backend="rust", split=True)
     assert e.total_mb < 4000

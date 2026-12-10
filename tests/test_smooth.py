@@ -107,7 +107,7 @@ def test_plan_never_lengthens() -> None:
 
 
 def test_pair_nets() -> None:
-    assert pair_nets({"USB_D+", "USB_D-", "ETH_TXP", "ETH_TXN", "KSZ_PME_N", "VCC_EN"}) == \
+    assert pair_nets({"USB_D+", "USB_D-", "ETH_TXP", "ETH_TXN", "PHY_PME_N", "VCC_EN"}) == \
         {"USB_D+", "USB_D-", "ETH_TXP", "ETH_TXN"}
 
 

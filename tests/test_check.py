@@ -26,7 +26,7 @@ def test_backbone_without_locked_copper_blocks(tiny_board, tmp_path):
 
 
 @pytest.mark.slow
-def test_f7_input_passes(f7_board, tmp_path):
-    rep = check_board(f7_board, tmp_path)
+def test_reference_board_passes(reference_board, tmp_path):
+    rep = check_board(reference_board, tmp_path)
     assert rep.blocking == ()
     assert len([n for n in rep.complete_nets if "_TRD_" in n]) == 16

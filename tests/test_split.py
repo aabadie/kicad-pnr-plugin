@@ -185,12 +185,12 @@ def test_stitching_capacitors_join_two_islands_on_their_own_nets():
     assert splits.stitching_points(ref, pads) == ["C1"]
 
 
-def test_review_finds_the_reference_planes_of_the_f7(f7_board, capsys):
+def test_review_finds_the_reference_planes_of_the_reference_board(reference_board, capsys):
     from kicad_pnr.cli import main
     from kicad_pnr.kicad.planes import review_splits
 
-    rev = review_splits(f7_board, ["ADC_*"], {}, None, 2.0)
+    rev = review_splits(reference_board, ["ADC_*"], {}, None, 2.0)
     assert dict(rev.reference) == {"F.Cu": "In1.Cu", "B.Cu": "In2.Cu"}
     assert all(n.startswith("ADC_") for n in rev.lengths)
-    assert main(["review", f7_board, "--nets", "ADC_*"]) in (0, 1)
+    assert main(["review", reference_board, "--nets", "ADC_*"]) in (0, 1)
     assert "reference planes: F.Cu over In1.Cu, B.Cu over In2.Cu" in capsys.readouterr().out

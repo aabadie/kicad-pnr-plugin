@@ -40,7 +40,7 @@ def test_command_line_stops_freerouting_early_when_asked(tiny_config):
 
 
 def test_dsn_clearances_get_a_safety_margin():
-    """Freerouting rounds to the micron and left 0.1489 mm against a 0.15 mm rule on the F7: every clearance of the
+    """Freerouting rounds to the micron and left 0.1489 mm against a 0.15 mm rule on the reference board: every clearance of the
     DSN grows by DSN_CLEARANCE_MARGIN_UM, the smd_smd ones included, and nothing else changes."""
     from kicad_pnr.engines.freerouting import DSN_CLEARANCE_MARGIN_UM, pad_dsn_clearances
 
@@ -54,7 +54,7 @@ def test_dsn_clearances_get_a_safety_margin():
 
 def test_a_via_without_annular_ring_keeps_its_routed_diameter(tiny_board, tmp_path):
     """Freerouting 2.6 routes small vias on wide-class nets; the SES import then gives them the class drill (annular 0).
-    Growing them to the class diameter broke clearances on the F7 (2026-11-28): the drill is narrowed instead, to the
+    Growing them to the class diameter broke clearances on the reference board: the drill is narrowed instead, to the
     board minimum annular width, so the via keeps the diameter Freerouting checked."""
     from helpers import with_changes
     from kicad_pnr.engines.freerouting import fix_via_annular
@@ -67,7 +67,7 @@ def test_a_via_without_annular_ring_keeps_its_routed_diameter(tiny_board, tmp_pa
 
 
 def test_freerouting_never_necks_below_the_board_minimum_width(tiny_board, tiny_config):
-    """Freerouting 2.6 necked a +3V3A track down to 0.075 mm on the F7 (2026-11-28); widened to the 0.1 mm minimum it
+    """Freerouting 2.6 necked a +3V3A track down to 0.075 mm on the reference board; widened to the 0.1 mm minimum it
     broke a clearance. The neck width is set to the board minimum track width of the project file."""
     from kicad_pnr.engines.freerouting import board_min_track_um
 
@@ -112,7 +112,7 @@ def test_tiny_routes_completely(tiny_job, tmp_path):
 
 def test_dsn_net_layers_move_nets_to_a_single_layer_class():
     """Nets restricted to one layer leave their class for a copy of it that uses only that layer (Specctra use_layer):
-    fast nets stay over the solid ground plane (F7, 2026-11-28)."""
+    fast nets stay over the solid ground plane (reference board)."""
     from kicad_pnr.engines.freerouting import restrict_dsn_layers
 
     text = ("(network\n    (class kicad_default A \"/x/B C\" \"unconnected-(J1-SBU1-PadA8)\" D\n      (circuit\n        (use_via V)\n      )\n"

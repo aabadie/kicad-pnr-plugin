@@ -19,6 +19,6 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-m 'not slow'"
 markers = [
-    "slow: runs on the F7 and gateway boards, minutes to hours",
+    "slow: runs on real boards, minutes to hours",
     "freerouting: needs Java 25 and the Freerouting jar",
 ]

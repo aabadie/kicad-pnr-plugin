@@ -41,7 +41,7 @@ class RoutingSettings:
     java: str = "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
     freerouting_passes: int = 100
     # Stop Freerouting 2.x after this many minutes (None: no limit) and skip its optimiser: it then hands back its
-    # best board early and the repair stage finishes it (on the F7, its best result comes in its 2nd strategy).
+    # best board early and the repair stage finishes it (on a real board, its best result came in its 2nd strategy).
     freerouting_timeout_min: int | None = None
     freerouting_optimizer: bool = True
     # Net name pattern (fnmatch) -> the only copper layer its autorouted tracks may use ("F.Cu" or "B.Cu"), no vias:
@@ -55,13 +55,13 @@ class RoutingSettings:
     pathfinder_threads: int = 1
     # "connection": each negotiation pass re-routes only the connections whose own path uses a conflicting cell (or
     # passes near one) and keeps the other connections of their nets (CRoute, Vansteenkiste et al. 2016); "net":
-    # every connection of a net in or near a conflict (default: on an F7 window, "connection" took 48 passes
+    # every connection of a net in or near a conflict (default: on a repair window, "connection" took 48 passes
     # instead of 37, in 72 s instead of 79 s).
     pathfinder_reroute: str = "net"
     # Global routing before the detailed passes: tiles of this side (mm, 0: off) for windows of more than
     # pathfinder_global_min_mm x pathfinder_global_min_mm; the detailed A* of each connection stays in its corridor
     # (its tiles grown by one tile), or the whole window if its corridor has no path or it stays in conflict. Off by
-    # default: on an F7 window (28 x 30 mm) with tiles of 2 mm it took 60 passes instead of 37 with
+    # default: on a repair window (28 x 30 mm) with tiles of 2 mm it took 60 passes instead of 37 with
     # pathfinder_reroute = "net", and 38 passes (68 s instead of 79 s) with "connection".
     pathfinder_global_tile_mm: float = 0.0
     pathfinder_global_min_mm: float = 20.0
@@ -106,7 +106,7 @@ Rect = tuple[float, float, float, float]
 class PlacementSettings:
     """Automatic placement (milestone M3, `kicad-pnr place`, src/kicad_pnr/placement/)."""
     enabled: bool = False
-    # "global": quadratic placement with a density term, legalization, orientation; "ring": the F7 greedy ring placer
+    # "global": quadratic placement with a density term, legalization, orientation; "ring": a greedy ring placer
     method: str = "global"
     fixed: tuple[str, ...] = ()
     # nets left out of the wire length (planes); None: the nets of the board's copper zones

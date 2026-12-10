@@ -10,7 +10,7 @@ Negotiated congestion (McMurchie and Ebeling, 1995) on a two-layer grid inside o
    pressure grows and every connection of the nets in conflict (and of those passing close to a conflict) is routed
    again (routing.pathfinder_reroute = "net", the default); with "connection" (after CRoute, Vansteenkiste et al.
    2016) only the connections whose own path uses a conflicting cell or passes close to a conflict are, the other
-   connections of their nets keeping their paths (faster passes, but more of them on an F7 window). A net occupies
+   connections of their nets keeping their paths (faster passes, but more of them on a real board). A net occupies
    the cells within half its width plus half the clearance of its centre line, so nets that share no cell keep the
    clearance. An item of a plane net (a zone on an inner layer) that misses its connection drops a via into its
    plane where the via blocks nobody; no via ever stands on an SMD pad.
@@ -21,7 +21,7 @@ Negotiated congestion (McMurchie and Ebeling, 1995) on a two-layer grid inside o
    routed in the whole window from then on.
 4. Output: tracks at multiples of 45 degrees (grid steps merged), vias at the layer changes.
 
-The algorithm and its constants are those of the prototype; what was specific to the F7 is now in the settings: the
+The algorithm and its constants are those of the prototype; what was board-specific is now in the settings: the
 routing width of each net class, the isolation nets and distance, the fixed (complete) nets and the seed.
 
 Backends (routing.pathfinder_backend): "python" runs the A* below; "rust" runs the same A* in the pfcore extension
@@ -29,7 +29,7 @@ Backends (routing.pathfinder_backend): "python" runs the A* below; "rust" runs t
 routing.pathfinder_threads above 1, the connections of one pass are cut, in their seeded order, into batches of
 connections of different nets whose terminal boxes (grown by the routing width and clearance) do not overlap; the
 connections of a batch are routed in parallel against the occupancy at the start of the batch, then merged in order.
-The result depends only on the seed, not on the thread count; it can differ from the sequential one (on three F7
+The result depends only on the seed, not on the thread count; it can differ from the sequential one (on three
 repair windows it did not). The clearance check at the end of each pass runs net by net, in the box of the net's
 cells grown by its clearance distance.
 
