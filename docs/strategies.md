@@ -145,11 +145,11 @@ the kernel), 1014 MB after for 60 passes in 54 min; estimate 1533 MB. Synthetic 
   (against 37 passes / 79 s without tiles); both stay off by default.
 - Exact solver: two crossing connections needing a via on a 6 x 6 mm window: solution in 5 s (time limit);
   five tiny-board connections on a 22 x 19 mm window at 0.7 mm: optimal in 0.6 s.
-- Escape on the F7 input (tests/data/f7_run8, U10 KSZ9563, 0.4 mm QFN-64, margin 1 mm): 35 pins to escape (the
+- Escape on the F7 input (tests/data/f7_run8, not published, U10 KSZ9563, 0.4 mm QFN-64, margin 1 mm): 35 pins to escape (the
   others are complete Ethernet pairs, unconnected or already routed), 30 escaped on a 28 x 28 grid of 0.4 mm with
   2 vias, optimal in 79 s; not escaped: four +1V2 pins (plane on In2.Cu, no free via spot next to them) and one
   GND pin. The escape copper alone adds no DRC error.
-- Placement of the F7 run 8 input (tests/data/f7_run8, rules of the F7 generator in f7_place.pnr.toml): 124 free
+- Placement of the F7 run 8 input (tests/data/f7_run8, not published, rules of the F7 generator in f7_place.pnr.toml): 124 free
   parts (202 fixed, 134 of them by locked copper). Ring + orientation in 10 s: no overlap, outline, copper or
   corridor clash, 43 of 43 near rules, 1 region left (D11, pulled to the latch of another block), wire 4241 mm
   and 660 crossings against 4256 mm and 672 for the current F7 placement. Global + legalization + orientation in

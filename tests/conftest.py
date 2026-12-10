@@ -1,4 +1,4 @@
-"""Shared fixtures: copies of the test boards in tmp_path, and the Freerouting availability marker."""
+"""Shared fixtures: copies of the test boards in tmp_path, the Freerouting and F7 input availability markers."""
 import os
 import shutil
 
@@ -10,6 +10,10 @@ JAVA_25: str = "/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
 
 requires_freerouting = pytest.mark.skipif(not (os.path.exists(JAR_2_6) and os.path.exists(JAVA_25)),
                                           reason="needs Java 25 and the Freerouting 2.6.0 jar")
+
+F7_BOARD: str = os.path.join(DATA, "f7_run8", "f7.kicad_pcb")
+requires_f7 = pytest.mark.skipif(not os.path.exists(F7_BOARD),
+                                 reason="needs the F7 run 8 input (tests/data/f7_run8, not published)")
 
 
 def copy_set(folder: str, name: str, dst_dir: str) -> str:
@@ -29,6 +33,8 @@ def tiny_board(tmp_path) -> str:
 
 @pytest.fixture
 def f7_board(tmp_path) -> str:
+    if not os.path.exists(F7_BOARD):
+        pytest.skip("needs the F7 run 8 input (tests/data/f7_run8, not published)")
     return copy_set("f7_run8", "f7", str(tmp_path))
 
 

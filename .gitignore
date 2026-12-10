@@ -13,3 +13,4 @@ fp-info-cache
 ~*.lck
 *.so
 rust/pfcore/target/
+tests/data/f7_run8/

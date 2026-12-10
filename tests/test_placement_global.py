@@ -2,6 +2,7 @@
 import random
 from types import MappingProxyType
 
+from conftest import requires_f7
 from kicad_pnr.config import PlacementSettings
 from kicad_pnr.placement.constraints import build_rules, check_placement
 from kicad_pnr.placement.cost import CostModel
@@ -77,6 +78,7 @@ def test_parts_stay_in_their_block_regions():
     assert rep.ok, rep.violations
 
 
+@requires_f7
 def test_global_placement_of_the_f7_run8_input():
     import os
 

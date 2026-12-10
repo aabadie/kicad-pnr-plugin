@@ -5,6 +5,7 @@ from types import MappingProxyType
 
 import pytest
 
+from conftest import requires_f7
 from kicad_pnr.config import PlacementSettings, load_config
 from kicad_pnr.placement.constraints import build_rules, check_placement, near_distance
 from kicad_pnr.placement.model import Obstacle, PlaceBoard, rect_part
@@ -68,6 +69,7 @@ def test_ring_places_the_tiny_board(tmp_path):
     assert rep.met["near"] == 2
 
 
+@requires_f7
 def test_ring_places_the_f7_run8_input_with_the_f7_rules():
     board = os.path.join(DATA, "f7_run8", "f7.kicad_pcb")
     b, rules, pos = _place_board(board, os.path.join(DATA, "f7_run8", "f7_place.pnr.toml"))
