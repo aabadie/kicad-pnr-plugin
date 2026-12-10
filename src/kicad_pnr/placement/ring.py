@@ -1,4 +1,4 @@
-"""Greedy ring placer (the F7 generator's place.py, generalised): each free part goes next to the pads it connects to.
+"""Greedy ring placer (taken from a board generator, generalised): each free part goes next to the pads it connects to.
 
 Decoupling capacitors (one ground pad, one rail pad) are spread over the rail pins of the ICs of their block, one pin
 each before any pin gets a second one. A part with a `near` rule goes next to that pad. Every other part is pulled

@@ -47,7 +47,7 @@ def board_min_track_um(board_path: str) -> int | None:
 
 def freerouting_command(config: PnrConfig, dsn: str, ses: str, threads: int, neck_um: int | None = None) -> list[str]:
     """The command line of one Freerouting run. 2.x: no GUI, no usage data, max_passes, the neck-down width (never
-    below the board minimum track width: Freerouting necked to 0.075 mm on the F7) and the optional job timeout and
+    below the board minimum track width: Freerouting necked to 0.075 mm on a board) and the optional job timeout and
     optimiser switch; 1.x: the old -mp flag."""
     jar = os.path.expanduser(config.routing.freerouting_jar)
     passes = config.routing.freerouting_passes
@@ -74,7 +74,7 @@ def _prepare_in_kicad(path: str, dsn_path: str, keep_unlocked: bool, iso_nets: f
 
     board = pcbnew.LoadBoard(path)
     # Delete, not Remove: a zone taken off with Remove is freed by its Python wrapper while pcbnew still refers to it,
-    # which corrupts the SWIG objects returned afterwards (seen on the F7: GetEnabledLayers lost its type)
+    # which corrupts the SWIG objects returned afterwards (seen on the reference board: GetEnabledLayers lost its type)
     pours = rule_areas = 0
     for zone in list(board.Zones()):
         if zone.GetIsRuleArea():
@@ -120,7 +120,7 @@ def _empty_pins(dsn_path: str, nets: frozenset[str]) -> int:
 
 
 # Added to every clearance of the DSN (micrometres): Freerouting works on a micrometre grid and can end 1 um short of a
-# rule (0.1489 mm against 0.15 mm on the F7, 2026-11-28); the KiCad DRC is the reference.
+# rule (0.1489 mm against 0.15 mm on the reference board); the KiCad DRC is the reference.
 DSN_CLEARANCE_MARGIN_UM: float = 5.0
 _CLEARANCE = re.compile(r"\(clearance ([0-9.]+)")
 
@@ -225,7 +225,7 @@ def _fix_annular(board: object, via_sizes: dict[str, tuple[float, float]]) -> in
     """Every via with an annular width below the board minimum keeps its routed diameter and gets the widest drill
     that leaves the minimum annular width; only when that drill would be below the board minimum drill does it take its
     net class via size. Freerouting 2.6 routes small vias on wide-class nets and the SES import gives them the class
-    drill (annular width 0, design L9); growing them to the class diameter broke clearances on the F7 (2026-11-28)."""
+    drill (annular width 0, design L9); growing them to the class diameter broke clearances on the reference board."""
     import pcbnew
 
     ds = board.GetDesignSettings()
@@ -307,7 +307,7 @@ def _fix_width_in_kicad(path: str) -> int:
 
 def fix_below_minimum_width(path: str) -> int:
     """Gives the board minimum width to every track narrower than it, in place: Freerouting necks tracks down at some
-    pins below the minimum (0.09 mm on the F7 for a 0.1 mm minimum). Returns how many tracks were widened."""
+    pins below the minimum (0.09 mm on a real board for a 0.1 mm minimum). Returns how many tracks were widened."""
     return run_in_kicad(_fix_width_in_kicad, path)
 
 

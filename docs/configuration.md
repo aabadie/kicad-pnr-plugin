@@ -76,7 +76,7 @@ not part of `run` yet.
 
 | key | type | default | use |
 | --- | --- | --- | --- |
-| `method` | "global" or "ring" | "global" | "global": quadratic placement with a density term, legalization, orientation; "ring": the F7 greedy ring placer, then orientation. |
+| `method` | "global" or "ring" | "global" | "global": quadratic placement with a density term, legalization, orientation; "ring": a greedy ring placer, then orientation. |
 | `fixed` | list of references | [] | Parts that stay where they are. Locked footprints and parts with locked copper ending on a pad are fixed too. |
 | `plane_nets` | list of nets | nets of the copper zones | Nets left out of the wire length and the crossings (their pins reach a plane). |
 | `part_gap_mm` | number >= 0 | 0.5 | Courtyard gap inside a block. |
@@ -117,7 +117,7 @@ B.Cu, a part with through-hole pads every layer) and rule areas that keep footpr
     [critical.backbone]
     netclasses = ["POWER"]
 
-## Example: dense 4-layer board (F7-like)
+## Example: dense 4-layer board
 
     [run]
     engines = ["freerouting", "pathfinder"]
@@ -131,7 +131,7 @@ B.Cu, a part with through-hole pads every layer) and rule areas that keep footpr
     pathfinder_backend = "rust"
     pathfinder_threads = 4
     pathfinder_reroute = "connection"
-    net_layers = { "/Ethernet/KSZ_RXD*" = "F.Cu", "/Ethernet/KSZ_TXD*" = "F.Cu" }
+    net_layers = { "/Ethernet/RMII_RXD*" = "F.Cu", "/Ethernet/RMII_TXD*" = "F.Cu" }
     repair_strategy = ["pathfinder", "exact"]
 
     [critical.complete]

@@ -39,7 +39,7 @@
 
 - **freerouting** (bulk): Freerouting 2.6 through a DSN export and SES import, in a separate Java process.
   Best on a whole board. `freerouting_timeout_min` stops it early and `freerouting_optimizer = false` skips its
-  optimiser: on the F7 its best board comes in its second strategy, and the rest of its time brings little.
+  optimiser: on the reference board its best board comes in its second strategy, and the rest of its time brings little.
   Limits: it sees the class rules, the isolation and the keep-outs but not the other custom rules, and may leave
   a few connections that the repair stage then finishes.
 - **pathfinder** (repair): negotiated-congestion A* (PathFinder) on a grid of `grid_mm`, two layers and vias, hard
@@ -64,7 +64,7 @@
   unconnected items), the net's uncovered crossings went down and the board's did not go up. A second pass with an
   8 mm margin retries the nets not kept while time remains. The report has one line per net and pass (crossings
   before and after, kept or reverted, seconds) and a total. The former all-at-once reroute (every such net ripped at
-  once and repaired as a whole) is gone: on the F7 it took 21 min, left 16 unconnected items and was reverted.
+  once and repaired as a whole) is gone: 21 min on the reference board, 16 unconnected items left, reverted.
   Limits: vias of the aware nets (layer changes of the return current) are not costed; with "forbid" a connection
   whose pads sit on two islands with no allowed crossing is left unrouted.
 - **exact** (repair strategy or engine): 0/1 multi-commodity flow on a coarse grid (pitch at least the width plus
@@ -90,7 +90,7 @@ free parts coloured by block). Exit code 0 when no rule is broken, 1 otherwise.
 
 1. **read and constraints** (placement/io.py, constraints.py): parts with their courtyard and pads at rotation 0,
    locked copper as obstacles, the [placement] rules; fixed parts, blocks, regions.
-2. **ring** (`method = "ring"`, ring.py): the F7 generator's greedy placer. Parts in order (near-rule parts after
+2. **ring** (`method = "ring"`, ring.py): a generalised greedy placer. Parts in order (near-rule parts after
    their target, decoupling capacitors spread over the rail pins of their block's ICs, then the rest towards the
    centre of their placed signal pads); for each, the free spots on rings around its target with the four
    rotations, scored by wire length; the spots that keep its region and near rule first.
@@ -129,28 +129,28 @@ nets, threads, backend, split map) and refuses the window with `pathfinder not r
 above `routing.pathfinder_memory_mb` (default 4000); the engine then returns no change. The estimate is meant to be
 an upper bound; it is logged in the window log (`pathfinder: memory estimate`).
 
-Measured (routing child peak RSS): F7 repair window (28 x 30 mm, 151 connections, rust) 746 MB before, 477 MB after
-with 1 thread, 859 MB before, 580 MB after with 4 threads, same paths; estimate 685 MB. Whole F7 board in the
+Measured (routing child peak RSS): one repair window (28 x 30 mm, 151 connections, rust) 746 MB before, 477 MB after
+with 1 thread, 859 MB before, 580 MB after with 4 threads, same paths; estimate 685 MB. Whole reference board in its
 enclosure (151 x 147 mm, 1551 x 1516 cells, 295 nets, 434 connections, rust, 1 thread): 19.4 GB before (stopped by
 the kernel), 1014 MB after for 60 passes in 54 min; estimate 1533 MB. Synthetic 1000 x 1000 grid with 160 nets:
 1679 MB before, 101 MB after.
 
-## Measured numbers (F7 board, 4 layers, 160 x 110 mm, KSZ9563 0.4 mm QFN-64)
+## Measured numbers (reference board: 4 layers, 160 x 110 mm, 0.4 mm QFN-64 Ethernet switch)
 
 - Full run (Freerouting with early stop, rust repair, cleanup, DRC): about 6 minutes.
-- Rust backend against the python reference on three F7 repair windows (16 to 151 connections): 1.4 to 5.9 times
+- Rust backend against the python reference on three repair windows (16 to 151 connections): 1.4 to 5.9 times
   faster per PathFinder run (16 to 103 s instead of 22 to 602 s); 4 threads saved another 0 to 26 %.
-- `pathfinder_reroute` on an F7 window: "connection" converged in 48 passes / 72 s, "net" in 37 passes / 79 s.
-- Global tiles of 2 mm on an F7 window (28 x 30 mm): 38 passes / 68 s with "connection", 60 passes with "net"
+- `pathfinder_reroute` on a repair window: "connection" converged in 48 passes / 72 s, "net" in 37 passes / 79 s.
+- Global tiles of 2 mm on a repair window (28 x 30 mm): 38 passes / 68 s with "connection", 60 passes with "net"
   (against 37 passes / 79 s without tiles); both stay off by default.
 - Exact solver: two crossing connections needing a via on a 6 x 6 mm window: solution in 5 s (time limit);
   five tiny-board connections on a 22 x 19 mm window at 0.7 mm: optimal in 0.6 s.
-- Escape on the F7 input (tests/data/f7_run8, not published, U10 KSZ9563, 0.4 mm QFN-64, margin 1 mm): 35 pins to escape (the
-  others are complete Ethernet pairs, unconnected or already routed), 30 escaped on a 28 x 28 grid of 0.4 mm with
+- Escape on the reference board (Ethernet switch U10, 0.4 mm QFN-64, margin 1 mm): 35 pins to escape (the others
+  are complete Ethernet pairs, unconnected or already routed), 30 escaped on a 28 x 28 grid of 0.4 mm with
   2 vias, optimal in 79 s; not escaped: four +1V2 pins (plane on In2.Cu, no free via spot next to them) and one
   GND pin. The escape copper alone adds no DRC error.
-- Placement of the F7 run 8 input (tests/data/f7_run8, not published, rules of the F7 generator in f7_place.pnr.toml): 124 free
-  parts (202 fixed, 134 of them by locked copper). Ring + orientation in 10 s: no overlap, outline, copper or
+- Placement of the reference board (rules of its generator in a `[placement]` configuration): 124 free parts
+  (202 fixed, 134 of them by locked copper). Ring + orientation in 10 s: no overlap, outline, copper or
   corridor clash, 43 of 43 near rules, 1 region left (D11, pulled to the latch of another block), wire 4241 mm
-  and 660 crossings against 4256 mm and 672 for the current F7 placement. Global + legalization + orientation in
+  and 660 crossings against 4256 mm and 672 for its current placement. Global + legalization + orientation in
   12 s: 41 of 43 near rules, wire 4444 mm, 735 crossings.

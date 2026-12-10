@@ -6,7 +6,7 @@ centre. Each one takes the legal spot of least displacement on rings around its 
 pad when that is too far for the rule (snapped to the grid, four rotations, its own rotation preferred), keeping its
 region and its near rules (either side) when it can (ring._search). Abacus row packing does not fit mixed-size PCB
 parts; a nearest-spot search with the courtyard gaps does. Greedy: a part may find the spot at its pad taken by an
-earlier one (2 of 43 near rules on the F7 run 8 input); rip-up and repair belong to detailed placement (task 5).
+earlier one (2 of 43 near rules on the reference board); rip-up and repair belong to detailed placement (task 5).
 """
 import math
 from collections.abc import Mapping

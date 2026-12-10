@@ -2,7 +2,7 @@
 import random
 from types import MappingProxyType
 
-from conftest import requires_f7
+from conftest import requires_reference
 from kicad_pnr.config import PlacementSettings
 from kicad_pnr.placement.constraints import build_rules, check_placement
 from kicad_pnr.placement.cost import CostModel
@@ -78,17 +78,17 @@ def test_parts_stay_in_their_block_regions():
     assert rep.ok, rep.violations
 
 
-@requires_f7
-def test_global_placement_of_the_f7_run8_input():
+@requires_reference
+def test_global_placement_of_the_reference_board():
     import os
 
     from kicad_pnr.config import load_config
     from kicad_pnr.placement.io import read_place_board
 
-    data = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "f7_run8")
-    board = os.path.join(data, "f7.kicad_pcb")
+    data = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "reference")
+    board = os.path.join(data, "reference.kicad_pcb")
     b = read_place_board(board)
-    rules = build_rules(b, load_config(board, os.path.join(data, "f7_place.pnr.toml")).placement)
+    rules = build_rules(b, load_config(board, os.path.join(data, "reference_place.pnr.toml")).placement)
     out = legalize(b, rules, global_place(b, rules, _start(b)))
     rep = check_placement(b, rules, out)
     assert not [v for v in rep.violations if v.kind not in ("region", "near")], rep.violations[:10]

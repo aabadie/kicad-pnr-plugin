@@ -1,11 +1,11 @@
-"""Ring placer (the F7 place.py generalised): synthetic board, the tiny board and the F7 run 8 input."""
+"""Ring placer: synthetic board, the tiny board and the reference board."""
 import os
 from dataclasses import replace
 from types import MappingProxyType
 
 import pytest
 
-from conftest import requires_f7
+from conftest import requires_reference
 from kicad_pnr.config import PlacementSettings, load_config
 from kicad_pnr.placement.constraints import build_rules, check_placement, near_distance
 from kicad_pnr.placement.model import Obstacle, PlaceBoard, rect_part
@@ -69,16 +69,16 @@ def test_ring_places_the_tiny_board(tmp_path):
     assert rep.met["near"] == 2
 
 
-@requires_f7
-def test_ring_places_the_f7_run8_input_with_the_f7_rules():
-    board = os.path.join(DATA, "f7_run8", "f7.kicad_pcb")
-    b, rules, pos = _place_board(board, os.path.join(DATA, "f7_run8", "f7_place.pnr.toml"))
+@requires_reference
+def test_ring_places_the_reference_board_with_its_rules():
+    board = os.path.join(DATA, "reference", "reference.kicad_pcb")
+    b, rules, pos = _place_board(board, os.path.join(DATA, "reference", "reference_place.pnr.toml"))
     free = [r for r in b.parts if r not in rules.fixed]
     assert len(free) > 50
     rep = check_placement(b, rules, pos)
     assert not [v for v in rep.violations if v.kind != "region"], rep.violations[:10]
     assert rep.met["near"] == len(rules.near)
     # regions are soft: a near rule may pull a part out of its block (D11 to the latch U12 of another block); the
-    # current F7 placement of this board breaks seven
+    # current placement of this board breaks seven
     current = check_placement(b, rules, {r: (p.x, p.y, p.rot) for r, p in b.parts.items()})
     assert len(rep.violations) < len([v for v in current.violations if v.kind == "region"])
